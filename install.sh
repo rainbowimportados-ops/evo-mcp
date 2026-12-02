@@ -134,12 +134,18 @@ EOF
   chmod 600 .env
 fi
 
-# shellcheck disable=SC1091
-set -a; . ./.env; set +a
+# Lê o .env literalmente (valores podem ter espaços, ex.: nome da instância)
+envget() { sed -n "s/^$1=//p" .env | head -1; }
+EVOLUTION_API_URL="$(envget EVOLUTION_API_URL)"
+EVOLUTION_API_KEY="$(envget EVOLUTION_API_KEY)"
+EVOLUTION_INSTANCE="$(envget EVOLUTION_INSTANCE)"
+MCP_SECRET="$(envget MCP_SECRET)"
+CF_TUNNEL_TOKEN="$(envget CF_TUNNEL_TOKEN)"
+INSTANCE_URLENC="$(python3 -c 'import sys,urllib.parse;print(urllib.parse.quote(sys.argv[1],safe=""))' "$EVOLUTION_INSTANCE")"
 
 # ---------- Teste da Evolution ----------
 say "Testando acesso à Evolution"
-STATE="$(curl -fsS -m 15 -H "apikey: $EVOLUTION_API_KEY" "$EVOLUTION_API_URL/instance/connectionState/$EVOLUTION_INSTANCE" 2>&1 || true)"
+STATE="$(curl -fsS -m 15 -H "apikey: $EVOLUTION_API_KEY" "$EVOLUTION_API_URL/instance/connectionState/$INSTANCE_URLENC" 2>&1 || true)"
 echo "$STATE"
 echo "$STATE" | grep -q '"state"' || warn "A Evolution não respondeu como esperado. Confira URL, apikey e instância em $DIR/.env e rode o instalador de novo."
 
