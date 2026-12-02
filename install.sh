@@ -42,15 +42,80 @@ cp -a "$TMP/." "$DIR/"
 rm -rf "$TMP"
 cd "$DIR"
 
+# ---------- Detecção automática ----------
+# Procura a apikey global da Evolution nesta VPS (container Docker ou arquivo .env).
+detect_evo_key() {
+  local k="" c f
+  if command -v docker >/dev/null 2>&1; then
+    for c in $(docker ps --format '{{.Names}}' 2>/dev/null); do
+      k="$(docker inspect "$c" --format '{{range .Config.Env}}{{println .}}{{end}}' 2>/dev/null \
+            | sed -n 's/^AUTHENTICATION_API_KEY=//p' | head -1)"
+      [ -n "$k" ] && break
+    done
+  fi
+  if [ -z "$k" ]; then
+    while IFS= read -r f; do
+      k="$(sed -n 's/^AUTHENTICATION_API_KEY=//p' "$f" | head -1 | tr -d "\"'\r")"
+      [ -n "$k" ] && break
+    done < <(find /root /opt /home /srv /var/www -maxdepth 5 -name '.env' 2>/dev/null)
+  fi
+  printf '%s' "$k"
+}
+
+# Lista as instâncias da Evolution e deixa escolher pelo número.
+pick_instance() {
+  local url="$1" key="$2" json names n i choice
+  json="$(curl -fsS -m 15 -H "apikey: $key" "$url/instance/fetchInstances" 2>/dev/null || true)"
+  names="$(printf '%s' "$json" | python3 -c '
+import json, sys
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    sys.exit(0)
+for it in data if isinstance(data, list) else []:
+    inst = it.get("instance", it) if isinstance(it, dict) else {}
+    name = inst.get("name") or inst.get("instanceName")
+    status = inst.get("connectionStatus") or inst.get("status") or ""
+    if name:
+        print(f"{name}\t{status}")
+' 2>/dev/null || true)"
+  [ -n "$names" ] || return 0
+  n="$(printf '%s\n' "$names" | wc -l)"
+  echo "Instâncias encontradas na Evolution:" > /dev/tty
+  i=1
+  while IFS=$'\t' read -r nm st; do
+    printf '  %s) %s  (%s)\n' "$i" "$nm" "$st" > /dev/tty
+    i=$((i+1))
+  done <<< "$names"
+  choice="$(ask "Escolha o número da instância [1]: ")"
+  choice="${choice:-1}"
+  if [[ "$choice" =~ ^[0-9]+$ ]] && [ "$choice" -ge 1 ] && [ "$choice" -le "$n" ]; then
+    printf '%s\n' "$names" | sed -n "${choice}p" | cut -f1
+  fi
+}
+
 # ---------- .env ----------
 if [ ! -f .env ]; then
-  say "Configuração (o que você digitar fica só na VPS, em $DIR/.env)"
+  say "Configuração (fica só na VPS, em $DIR/.env)"
   EVO_URL="$(ask "URL da Evolution API [$DEFAULT_EVO_URL]: ")"
   EVO_URL="${EVO_URL:-$DEFAULT_EVO_URL}"
-  EVO_INSTANCE="$(ask "Nome da instância do WhatsApp (como aparece no manager): ")"
-  [ -n "$EVO_INSTANCE" ] || die "Instância é obrigatória."
-  EVO_KEY="$(ask_secret "API key da Evolution (não aparece ao digitar): ")"
+
+  EVO_KEY="$(detect_evo_key)"
+  if [ -n "$EVO_KEY" ]; then
+    say "API key da Evolution encontrada automaticamente nesta VPS (${#EVO_KEY} caracteres)"
+  else
+    warn "Não achei a API key automaticamente."
+    echo "Cole a API key e aperte Enter. Ela NÃO aparece na tela, nem ao colar (é normal)." > /dev/tty
+    EVO_KEY="$(ask_secret "API key da Evolution: ")"
+  fi
   [ -n "$EVO_KEY" ] || die "API key é obrigatória."
+
+  EVO_INSTANCE="$(pick_instance "$EVO_URL" "$EVO_KEY")"
+  if [ -z "$EVO_INSTANCE" ]; then
+    EVO_INSTANCE="$(ask "Nome da instância do WhatsApp (como aparece no manager): ")"
+  fi
+  [ -n "$EVO_INSTANCE" ] || die "Instância é obrigatória."
+  say "Instância escolhida: $EVO_INSTANCE"
   CF_TOKEN="$(ask_secret "Token do Cloudflare Tunnel (Enter para pular por enquanto): ")"
   SECRET="$(openssl rand -hex 32 2>/dev/null || head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
 
