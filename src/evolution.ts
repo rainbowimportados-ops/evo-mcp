@@ -1,0 +1,137 @@
+// Cliente mínimo da Evolution API v2.
+// Docs: https://doc.evolution-api.com/v2
+
+export interface EvolutionConfig {
+  baseUrl: string; // ex.: https://evo.seudominio.com
+  apiKey: string; // apikey global ou da instância
+  instance: string; // nome da instância (ex.: "vert")
+  timeoutMs?: number;
+}
+
+export class EvolutionError extends Error {
+  constructor(message: string, public status?: number) {
+    super(message);
+  }
+}
+
+export class EvolutionClient {
+  private base: string;
+
+  constructor(private cfg: EvolutionConfig) {
+    this.base = cfg.baseUrl.replace(/\/+$/, "");
+  }
+
+  private async call<T = unknown>(method: "GET" | "POST", path: string, body?: unknown): Promise<T> {
+    const url = `${this.base}${path}/${encodeURIComponent(this.cfg.instance)}`;
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), this.cfg.timeoutMs ?? 20000);
+    try {
+      const res = await fetch(url, {
+        method,
+        headers: { "Content-Type": "application/json", apikey: this.cfg.apiKey },
+        body: body === undefined ? undefined : JSON.stringify(body),
+        signal: ctrl.signal,
+      });
+      const text = await res.text();
+      let data: unknown = text;
+      try {
+        data = text ? JSON.parse(text) : null;
+      } catch {
+        /* resposta não-JSON */
+      }
+      if (!res.ok) {
+        const detail = typeof data === "string" ? data : JSON.stringify(data);
+        throw new EvolutionError(`Evolution API ${res.status} em ${path}: ${detail.slice(0, 500)}`, res.status);
+      }
+      return data as T;
+    } catch (err) {
+      if (err instanceof EvolutionError) throw err;
+      if ((err as Error).name === "AbortError") throw new EvolutionError(`Tempo esgotado chamando ${path}`);
+      throw new EvolutionError(`Falha de rede chamando ${path}: ${(err as Error).message}`);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  connectionState() {
+    return this.call<any>("GET", "/instance/connectionState");
+  }
+
+  findChats() {
+    return this.call<any>("POST", "/chat/findChats", {});
+  }
+
+  findContacts() {
+    return this.call<any>("POST", "/chat/findContacts", { where: {} });
+  }
+
+  findMessages(remoteJid: string, limit: number) {
+    return this.call<any>("POST", "/chat/findMessages", {
+      where: { key: { remoteJid } },
+      page: 1,
+      offset: limit,
+    });
+  }
+
+  whatsappNumbers(numbers: string[]) {
+    return this.call<any>("POST", "/chat/whatsappNumbers", { numbers });
+  }
+
+  sendText(number: string, text: string) {
+    return this.call<any>("POST", "/message/sendText", { number, text });
+  }
+}
+
+// ---------- utilitários de normalização ----------
+
+/** Aceita "+55 (16) 99999-9999", "16999999999", "5516...@s.whatsapp.net" ou "...@g.us". */
+export function toJid(input: string, defaultCountry = "55"): string {
+  const s = input.trim();
+  if (s.includes("@")) return s;
+  let digits = s.replace(/\D/g, "");
+  if (!digits) throw new Error(`Número inválido: "${input}"`);
+  // Número brasileiro sem DDI (10 ou 11 dígitos com DDD)
+  if (defaultCountry && (digits.length === 10 || digits.length === 11)) digits = defaultCountry + digits;
+  return `${digits}@s.whatsapp.net`;
+}
+
+/** Para envio: grupos vão como JID, pessoas como só dígitos. */
+export function toSendNumber(input: string, defaultCountry = "55"): string {
+  const jid = toJid(input, defaultCountry);
+  return jid.endsWith("@g.us") ? jid : jid.split("@")[0];
+}
+
+export function asArray(data: any): any[] {
+  if (Array.isArray(data)) return data;
+  if (Array.isArray(data?.records)) return data.records;
+  if (Array.isArray(data?.messages?.records)) return data.messages.records;
+  if (Array.isArray(data?.messages)) return data.messages;
+  if (Array.isArray(data?.data)) return data.data;
+  return [];
+}
+
+export function messageText(m: any): string {
+  const msg = m?.message ?? {};
+  return (
+    msg.conversation ??
+    msg.extendedTextMessage?.text ??
+    msg.imageMessage?.caption ??
+    msg.videoMessage?.caption ??
+    msg.documentMessage?.caption ??
+    msg.buttonsResponseMessage?.selectedDisplayText ??
+    msg.listResponseMessage?.title ??
+    (m?.messageType ? `[${m.messageType}]` : "[mensagem sem texto]")
+  );
+}
+
+export function tsToIso(ts: unknown): string | null {
+  if (ts === null || ts === undefined || ts === "") return null;
+  if (typeof ts === "string" && Number.isNaN(Number(ts))) {
+    const d = new Date(ts);
+    return Number.isNaN(d.getTime()) ? null : d.toISOString();
+  }
+  let n = Number(ts);
+  if (!Number.isFinite(n)) return null;
+  if (n < 1e12) n *= 1000; // segundos -> ms
+  return new Date(n).toISOString();
+}

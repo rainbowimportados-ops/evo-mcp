@@ -1,0 +1,291 @@
+import { timingSafeEqual } from "node:crypto";
+import express, { type Request, type Response, type NextFunction } from "express";
+import { z } from "zod";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import {
+  EvolutionClient,
+  asArray,
+  messageText,
+  toJid,
+  toSendNumber,
+  tsToIso,
+} from "./evolution.js";
+
+// ---------------- configuração ----------------
+
+function required(name: string): string {
+  const v = process.env[name]?.trim();
+  if (!v) {
+    console.error(`Variável de ambiente obrigatória ausente: ${name}`);
+    process.exit(1);
+  }
+  return v;
+}
+
+const EVOLUTION_API_URL = required("EVOLUTION_API_URL");
+const EVOLUTION_API_KEY = required("EVOLUTION_API_KEY");
+const EVOLUTION_INSTANCE = required("EVOLUTION_INSTANCE");
+const MCP_SECRET = required("MCP_SECRET");
+const PORT = Number(process.env.PORT ?? 3000);
+const READ_ONLY = /^(1|true|sim|yes)$/i.test(process.env.READ_ONLY ?? "");
+const MAX_SENDS_PER_HOUR = Number(process.env.MAX_SENDS_PER_HOUR ?? 30);
+const DEFAULT_COUNTRY = process.env.DEFAULT_COUNTRY_CODE ?? "55";
+
+if (MCP_SECRET.length < 32) {
+  console.error("MCP_SECRET precisa ter pelo menos 32 caracteres. Gere com: openssl rand -hex 32");
+  process.exit(1);
+}
+
+const evo = new EvolutionClient({
+  baseUrl: EVOLUTION_API_URL,
+  apiKey: EVOLUTION_API_KEY,
+  instance: EVOLUTION_INSTANCE,
+});
+
+// ---------------- limite de envios (freio de segurança) ----------------
+
+const sendLog: number[] = [];
+function canSend(): boolean {
+  const cutoff = Date.now() - 60 * 60 * 1000;
+  while (sendLog.length && sendLog[0] < cutoff) sendLog.shift();
+  return sendLog.length < MAX_SENDS_PER_HOUR;
+}
+
+// ---------------- helpers de resposta ----------------
+
+const ok = (data: unknown) => ({
+  content: [{ type: "text" as const, text: typeof data === "string" ? data : JSON.stringify(data, null, 2) }],
+});
+const fail = (msg: string) => ({ content: [{ type: "text" as const, text: msg }], isError: true });
+
+async function safe<T>(fn: () => Promise<T>) {
+  try {
+    return ok(await fn());
+  } catch (err) {
+    return fail((err as Error).message);
+  }
+}
+
+function contactName(c: any): string {
+  return c?.pushName ?? c?.name ?? c?.verifiedName ?? c?.notify ?? "";
+}
+
+// ---------------- servidor MCP ----------------
+
+function buildServer(): McpServer {
+  const server = new McpServer(
+    { name: "evolution-whatsapp", version: "1.0.0" },
+    {
+      instructions:
+        `Acesso ao WhatsApp do usuário pela Evolution API (instância "${EVOLUTION_INSTANCE}"). ` +
+        "Use as ferramentas de leitura livremente. Antes de usar enviar_mensagem, mostre ao usuário o " +
+        "destinatário e o texto exatos e espere a confirmação dele. Nunca envie a mesma mensagem para " +
+        "vários contatos em massa." +
+        (READ_ONLY ? " Este servidor está em modo somente leitura: não há envio." : ""),
+    }
+  );
+
+  server.registerTool(
+    "status_whatsapp",
+    {
+      title: "Status da conexão do WhatsApp",
+      description: "Mostra se a instância do WhatsApp na Evolution API está conectada (open), conectando ou desconectada.",
+      inputSchema: {},
+      annotations: { readOnlyHint: true, openWorldHint: false },
+    },
+    async () => safe(() => evo.connectionState())
+  );
+
+  server.registerTool(
+    "listar_conversas",
+    {
+      title: "Listar conversas",
+      description:
+        "Lista as conversas mais recentes do WhatsApp, com nome, número/JID, não lidas e data da última atividade. " +
+        "Use 'busca' para filtrar por nome ou número.",
+      inputSchema: {
+        limite: z.number().int().min(1).max(100).default(20).describe("Quantas conversas retornar (1-100)"),
+        busca: z.string().optional().describe("Filtra por parte do nome ou do número"),
+        somente_nao_lidas: z.boolean().default(false).describe("Retorna só conversas com mensagens não lidas"),
+      },
+      annotations: { readOnlyHint: true, openWorldHint: false },
+    },
+    async ({ limite, busca, somente_nao_lidas }) =>
+      safe(async () => {
+        const chats = asArray(await evo.findChats());
+        const termo = busca?.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
+        let list = chats.map((c: any) => ({
+          nome: contactName(c) || null,
+          jid: c.remoteJid ?? c.id,
+          grupo: String(c.remoteJid ?? c.id ?? "").endsWith("@g.us"),
+          nao_lidas: c.unreadCount ?? c.unreadMessages ?? 0,
+          ultima_atividade: tsToIso(c.updatedAt ?? c.lastMessage?.messageTimestamp ?? c.conversationTimestamp),
+          ultima_mensagem: c.lastMessage ? messageText(c.lastMessage).slice(0, 200) : undefined,
+        }));
+        if (termo) {
+          list = list.filter((c) =>
+            `${c.nome ?? ""}${c.jid ?? ""}`.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "").includes(termo)
+          );
+        }
+        if (somente_nao_lidas) list = list.filter((c) => Number(c.nao_lidas) > 0);
+        list.sort((a, b) => (b.ultima_atividade ?? "").localeCompare(a.ultima_atividade ?? ""));
+        return { total_encontrado: list.length, conversas: list.slice(0, limite) };
+      })
+  );
+
+  server.registerTool(
+    "ler_mensagens",
+    {
+      title: "Ler mensagens de uma conversa",
+      description:
+        "Lê as mensagens mais recentes de uma conversa. Aceita número com DDD (ex.: 16999990000), " +
+        "com DDI (5516999990000) ou o JID retornado por listar_conversas (inclusive grupos @g.us).",
+      inputSchema: {
+        contato: z.string().min(3).describe("Número ou JID da conversa"),
+        limite: z.number().int().min(1).max(100).default(20).describe("Quantas mensagens retornar (1-100)"),
+      },
+      annotations: { readOnlyHint: true, openWorldHint: false },
+    },
+    async ({ contato, limite }) =>
+      safe(async () => {
+        const jid = toJid(contato, DEFAULT_COUNTRY);
+        const msgs = asArray(await evo.findMessages(jid, limite));
+        const out = msgs
+          .map((m: any) => ({
+            data: tsToIso(m.messageTimestamp),
+            de: m.key?.fromMe ? "eu" : m.pushName ?? m.key?.participant ?? jid,
+            tipo: m.messageType,
+            texto: messageText(m),
+          }))
+          .sort((a, b) => (a.data ?? "").localeCompare(b.data ?? ""));
+        return { jid, quantidade: out.length, mensagens: out };
+      })
+  );
+
+  server.registerTool(
+    "buscar_contatos",
+    {
+      title: "Buscar contatos",
+      description: "Busca contatos salvos/conhecidos pela instância por parte do nome ou do número.",
+      inputSchema: {
+        termo: z.string().min(2).describe("Parte do nome ou do número"),
+        limite: z.number().int().min(1).max(50).default(15),
+      },
+      annotations: { readOnlyHint: true, openWorldHint: false },
+    },
+    async ({ termo, limite }) =>
+      safe(async () => {
+        const t = termo.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
+        const contatos = asArray(await evo.findContacts())
+          .map((c: any) => ({ nome: contactName(c) || null, jid: c.remoteJid ?? c.id }))
+          .filter((c) => `${c.nome ?? ""}${c.jid ?? ""}`.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "").includes(t));
+        return { total_encontrado: contatos.length, contatos: contatos.slice(0, limite) };
+      })
+  );
+
+  server.registerTool(
+    "verificar_numero",
+    {
+      title: "Verificar se número tem WhatsApp",
+      description: "Confere se um ou mais números têm WhatsApp e retorna o JID correto de cada um.",
+      inputSchema: {
+        numeros: z.array(z.string().min(8)).min(1).max(20).describe("Números com DDD (DDI 55 é adicionado se faltar)"),
+      },
+      annotations: { readOnlyHint: true, openWorldHint: false },
+    },
+    async ({ numeros }) =>
+      safe(() => evo.whatsappNumbers(numeros.map((n) => toSendNumber(n, DEFAULT_COUNTRY))))
+  );
+
+  if (!READ_ONLY) {
+    server.registerTool(
+      "enviar_mensagem",
+      {
+        title: "Enviar mensagem de texto",
+        description:
+          "Envia UMA mensagem de texto pelo WhatsApp do usuário. Só use depois que o usuário confirmar " +
+          "o destinatário e o texto exatos. Para grupos, passe o JID terminado em @g.us.",
+        inputSchema: {
+          numero: z.string().min(3).describe("Número com DDD/DDI ou JID"),
+          texto: z.string().min(1).max(4000).describe("Texto da mensagem"),
+        },
+        annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+      },
+      async ({ numero, texto }) => {
+        if (!canSend()) {
+          return fail(`Limite de ${MAX_SENDS_PER_HOUR} envios por hora atingido. Tente mais tarde.`);
+        }
+        return safe(async () => {
+          const destino = toSendNumber(numero, DEFAULT_COUNTRY);
+          const res = await evo.sendText(destino, texto);
+          sendLog.push(Date.now());
+          console.log(`[envio] ${new Date().toISOString()} -> ${destino} (${texto.length} caracteres)`);
+          return { enviado: true, destino, id: res?.key?.id ?? null, status: res?.status ?? null };
+        });
+      }
+    );
+  }
+
+  return server;
+}
+
+// ---------------- HTTP ----------------
+
+const app = express();
+app.disable("x-powered-by");
+app.set("trust proxy", true);
+app.use(express.json({ limit: "1mb" }));
+
+function secretMatches(candidate: string | undefined): boolean {
+  if (!candidate) return false;
+  const a = Buffer.from(candidate);
+  const b = Buffer.from(MCP_SECRET);
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
+// Aceita o segredo no caminho (/mcp/<segredo>) ou em "Authorization: Bearer <segredo>" em /mcp
+function auth(req: Request, res: Response, next: NextFunction) {
+  const fromPath = typeof req.params.secret === "string" ? req.params.secret : undefined;
+  const header = req.headers.authorization;
+  const fromHeader = header?.startsWith("Bearer ") ? header.slice(7).trim() : undefined;
+  if (secretMatches(fromPath) || secretMatches(fromHeader)) return next();
+  res.status(401).json({ jsonrpc: "2.0", error: { code: -32001, message: "Não autorizado" }, id: null });
+}
+
+async function handleMcp(req: Request, res: Response) {
+  // Modo stateless: um servidor e um transporte novos por requisição
+  const server = buildServer();
+  const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
+  res.on("close", () => {
+    transport.close().catch(() => {});
+    server.close().catch(() => {});
+  });
+  try {
+    await server.connect(transport);
+    await transport.handleRequest(req, res, req.body);
+  } catch (err) {
+    console.error("Erro no MCP:", err);
+    if (!res.headersSent) {
+      res.status(500).json({ jsonrpc: "2.0", error: { code: -32603, message: "Erro interno" }, id: null });
+    }
+  }
+}
+
+const methodNotAllowed = (_req: Request, res: Response) =>
+  res.status(405).json({ jsonrpc: "2.0", error: { code: -32000, message: "Método não permitido" }, id: null });
+
+for (const path of ["/mcp", "/mcp/:secret"]) {
+  app.post(path, auth, handleMcp);
+  app.get(path, auth, methodNotAllowed);
+  app.delete(path, auth, methodNotAllowed);
+}
+
+app.get("/health", (_req, res) => res.json({ ok: true }));
+
+app.listen(PORT, () => {
+  console.log(
+    `evo-mcp ouvindo na porta ${PORT} | instância "${EVOLUTION_INSTANCE}" | ` +
+      (READ_ONLY ? "SOMENTE LEITURA" : `envio liberado (máx. ${MAX_SENDS_PER_HOUR}/hora)`)
+  );
+});
