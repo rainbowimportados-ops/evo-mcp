@@ -33,6 +33,18 @@ O instalador:
 
 Rodar o mesmo comando de novo atualiza o código e mantém o `.env`.
 
+## Atualização automática
+
+O instalador liga um timer (`evo-mcp-update.timer`) que confere a branch `main` do GitHub a cada 5 minutos.
+Se houver commit novo, a VPS baixa, recompila e reinicia sozinha, sem precisar abrir o terminal.
+Se a versão nova não responder no `/health`, ela volta para a anterior automaticamente.
+
+```bash
+tail -n 20 /var/log/evo-mcp-update.log       # o que foi atualizado e quando
+systemctl list-timers evo-mcp-update.timer   # próxima verificação
+/opt/evo-mcp/update.sh --force               # forçar uma atualização agora
+```
+
 ## HTTPS com Cloudflare Tunnel
 
 O domínio fica no Cloudflare, então o acesso público é por um túnel, sem abrir porta na VPS.

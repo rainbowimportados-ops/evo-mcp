@@ -162,6 +162,43 @@ else
   warn "O evo-mcp não respondeu. Veja: cd $DIR && docker compose logs --tail=50"
 fi
 
+# ---------- Atualização automática ----------
+# Registra a versão instalada e liga um timer que confere o GitHub a cada 5 minutos.
+curl -fsSL -m 20 -H 'Accept: application/vnd.github.sha' \
+  "https://api.github.com/repos/$REPO/commits/main" > "$DIR/.version" 2>/dev/null || rm -f "$DIR/.version"
+chmod +x "$DIR/update.sh"
+
+if command -v systemctl >/dev/null 2>&1; then
+  cat > /etc/systemd/system/evo-mcp-update.service <<EOF
+[Unit]
+Description=Atualiza o evo-mcp a partir do GitHub
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=$DIR/update.sh
+EOF
+  cat > /etc/systemd/system/evo-mcp-update.timer <<EOF
+[Unit]
+Description=Confere atualizações do evo-mcp a cada 5 minutos
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+  systemctl daemon-reload
+  systemctl enable --now evo-mcp-update.timer >/dev/null
+  say "Atualização automática ligada (a cada 5 min). Log: /var/log/evo-mcp-update.log"
+else
+  ( crontab -l 2>/dev/null | grep -v 'evo-mcp/update.sh'; echo "*/5 * * * * $DIR/update.sh >/dev/null 2>&1" ) | crontab -
+  say "Atualização automática ligada via cron (a cada 5 min). Log: /var/log/evo-mcp-update.log"
+fi
+
 # ---------- Diagnóstico ----------
 say "Diagnóstico (pode mandar isto para o Claude; não contém segredos)"
 echo "Docker: $(docker --version)"
