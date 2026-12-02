@@ -7,11 +7,13 @@ Servidor MCP remoto que roda na VPS, na frente da Evolution API, e deixa o Claud
 | Ferramenta | O que faz |
 |---|---|
 | `status_whatsapp` | Mostra se a instância está conectada |
-| `listar_conversas` | Lista as conversas recentes; filtra por nome/número ou só não lidas |
+| `listar_conversas` | Lista as conversas recentes; filtra por nome/número, só não lidas ou só arquivadas |
 | `ler_mensagens` | Lê as últimas mensagens de uma conversa (contato ou grupo) |
 | `buscar_contatos` | Busca contatos por nome ou número |
 | `verificar_numero` | Confere se um número tem WhatsApp |
 | `enviar_mensagem` | Envia uma mensagem de texto (some se `READ_ONLY=true`) |
+| `marcar_como_lida` | Marca como lidas conversas escolhidas, as arquivadas ou os grupos com não lidas (some se `READ_ONLY=true`) |
+| `arquivar_conversa` | Arquiva ou desarquiva conversas (some se `READ_ONLY=true`) |
 
 Feito para a **Evolution API v2**. Nenhum segredo fica neste repositório: tudo vai para o `.env` na VPS.
 

@@ -80,6 +80,26 @@ export class EvolutionClient {
   sendText(number: string, text: string) {
     return this.call<any>("POST", "/message/sendText", { number, text });
   }
+
+  /** Envia confirmação de leitura para as mensagens indicadas. */
+  markMessageAsRead(readMessages: { remoteJid: string; fromMe: boolean; id: string }[]) {
+    return this.call<any>("POST", "/chat/markMessageAsRead", { readMessages });
+  }
+
+  /** Arquiva ou desarquiva uma conversa (precisa da chave da última mensagem). */
+  archiveChat(
+    chat: string,
+    lastMessage: { key: { remoteJid: string; fromMe: boolean; id: string }; messageTimestamp?: unknown },
+    archive: boolean
+  ) {
+    return this.call<any>("POST", "/chat/archiveChat", { chat, lastMessage, archive });
+  }
+}
+
+/** Lê a marcação de arquivada que a Evolution devolver, se devolver alguma. */
+export function chatArchived(c: any): boolean | null {
+  const v = c?.archived ?? c?.archive ?? c?.isArchived;
+  return typeof v === "boolean" ? v : null;
 }
 
 // ---------- utilitários de normalização ----------

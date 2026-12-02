@@ -6,6 +6,7 @@ import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/
 import {
   EvolutionClient,
   asArray,
+  chatArchived,
   messageText,
   toJid,
   toSendNumber,
@@ -71,6 +72,45 @@ function contactName(c: any): string {
   return c?.pushName ?? c?.name ?? c?.verifiedName ?? c?.notify ?? "";
 }
 
+interface ChatInfo {
+  nome: string | null;
+  jid: string;
+  grupo: boolean;
+  nao_lidas: number;
+  arquivada: boolean | null; // null = a Evolution não informou
+  ultima_atividade: string | null;
+  ultima_mensagem?: string;
+}
+
+async function loadChats(): Promise<ChatInfo[]> {
+  const chats = asArray(await evo.findChats());
+  return chats.map((c: any) => ({
+    nome: contactName(c) || null,
+    jid: c.remoteJid ?? c.id,
+    grupo: String(c.remoteJid ?? c.id ?? "").endsWith("@g.us"),
+    nao_lidas: Number(c.unreadCount ?? c.unreadMessages ?? 0) || 0,
+    arquivada: chatArchived(c),
+    ultima_atividade: tsToIso(c.updatedAt ?? c.lastMessage?.messageTimestamp ?? c.conversationTimestamp),
+    ultima_mensagem: c.lastMessage ? messageText(c.lastMessage).slice(0, 200) : undefined,
+  }));
+}
+
+const ARCHIVE_UNKNOWN =
+  "A Evolution API não está informando quais conversas estão arquivadas (nenhuma conversa veio com essa " +
+  "marcação). Use o filtro por grupos ou passe os contatos/JIDs diretamente.";
+
+/** Marca como lidas as mensagens recebidas mais recentes de uma conversa. */
+async function markChatRead(jid: string, unread: number): Promise<number> {
+  const limit = Math.min(Math.max(unread, 1), 100);
+  const msgs = asArray(await evo.findMessages(jid, limit));
+  const keys = msgs
+    .filter((m: any) => m?.key?.id && !m.key.fromMe)
+    .map((m: any) => ({ remoteJid: m.key.remoteJid ?? jid, fromMe: false, id: String(m.key.id) }));
+  if (!keys.length) return 0;
+  await evo.markMessageAsRead(keys);
+  return keys.length;
+}
+
 // ---------------- servidor MCP ----------------
 
 function buildServer(): McpServer {
@@ -102,33 +142,30 @@ function buildServer(): McpServer {
     {
       title: "Listar conversas",
       description:
-        "Lista as conversas mais recentes do WhatsApp, com nome, número/JID, não lidas e data da última atividade. " +
-        "Use 'busca' para filtrar por nome ou número.",
+        "Lista as conversas mais recentes do WhatsApp, com nome, número/JID, não lidas, se está arquivada " +
+        "(null quando a Evolution não informa) e data da última atividade. Use 'busca' para filtrar por nome ou número.",
       inputSchema: {
         limite: z.number().int().min(1).max(100).default(20).describe("Quantas conversas retornar (1-100)"),
         busca: z.string().optional().describe("Filtra por parte do nome ou do número"),
         somente_nao_lidas: z.boolean().default(false).describe("Retorna só conversas com mensagens não lidas"),
+        somente_arquivadas: z.boolean().default(false).describe("Retorna só conversas arquivadas"),
       },
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
-    async ({ limite, busca, somente_nao_lidas }) =>
+    async ({ limite, busca, somente_nao_lidas, somente_arquivadas }) =>
       safe(async () => {
-        const chats = asArray(await evo.findChats());
+        let list = await loadChats();
         const termo = busca?.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
-        let list = chats.map((c: any) => ({
-          nome: contactName(c) || null,
-          jid: c.remoteJid ?? c.id,
-          grupo: String(c.remoteJid ?? c.id ?? "").endsWith("@g.us"),
-          nao_lidas: c.unreadCount ?? c.unreadMessages ?? 0,
-          ultima_atividade: tsToIso(c.updatedAt ?? c.lastMessage?.messageTimestamp ?? c.conversationTimestamp),
-          ultima_mensagem: c.lastMessage ? messageText(c.lastMessage).slice(0, 200) : undefined,
-        }));
         if (termo) {
           list = list.filter((c) =>
             `${c.nome ?? ""}${c.jid ?? ""}`.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "").includes(termo)
           );
         }
-        if (somente_nao_lidas) list = list.filter((c) => Number(c.nao_lidas) > 0);
+        if (somente_nao_lidas) list = list.filter((c) => c.nao_lidas > 0);
+        if (somente_arquivadas) {
+          if (!list.some((c) => c.arquivada !== null)) throw new Error(ARCHIVE_UNKNOWN);
+          list = list.filter((c) => c.arquivada === true);
+        }
         list.sort((a, b) => (b.ultima_atividade ?? "").localeCompare(a.ultima_atividade ?? ""));
         return { total_encontrado: list.length, conversas: list.slice(0, limite) };
       })
@@ -224,6 +261,102 @@ function buildServer(): McpServer {
           return { enviado: true, destino, id: res?.key?.id ?? null, status: res?.status ?? null };
         });
       }
+    );
+
+    server.registerTool(
+      "marcar_como_lida",
+      {
+        title: "Marcar conversas como lidas",
+        description:
+          "Marca como lidas as mensagens recebidas de conversas do WhatsApp (envia a confirmação de leitura). " +
+          "Passe 'contatos' (números ou JIDs) ou use os filtros 'somente_arquivadas' e/ou 'somente_grupos', que " +
+          "pegam só conversas com mensagens não lidas. Atenção: quem mandou a mensagem pode ver o tique azul.",
+        inputSchema: {
+          contatos: z.array(z.string().min(3)).max(50).optional().describe("Números ou JIDs a marcar como lidos"),
+          somente_arquivadas: z.boolean().default(false).describe("Marca as conversas arquivadas com não lidas"),
+          somente_grupos: z.boolean().default(false).describe("Marca os grupos com não lidas"),
+          max_conversas: z.number().int().min(1).max(200).default(50).describe("Limite de conversas por chamada"),
+        },
+        annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+      },
+      async ({ contatos, somente_arquivadas, somente_grupos, max_conversas }) =>
+        safe(async () => {
+          const chats = await loadChats();
+          let alvos: { jid: string; nome: string | null; nao_lidas: number }[];
+          if (contatos?.length) {
+            alvos = contatos.map((c) => {
+              const jid = toJid(c, DEFAULT_COUNTRY);
+              const info = chats.find((x) => x.jid === jid);
+              return { jid, nome: info?.nome ?? null, nao_lidas: info?.nao_lidas ?? 20 };
+            });
+          } else {
+            if (!somente_arquivadas && !somente_grupos) {
+              throw new Error("Informe 'contatos' ou ative 'somente_arquivadas' e/ou 'somente_grupos'.");
+            }
+            let list = chats.filter((c) => c.nao_lidas > 0);
+            if (somente_arquivadas) {
+              if (!chats.some((c) => c.arquivada !== null)) throw new Error(ARCHIVE_UNKNOWN);
+              list = list.filter((c) => c.arquivada === true);
+            }
+            if (somente_grupos) list = list.filter((c) => c.grupo);
+            alvos = list;
+          }
+          const pendentes = alvos.length;
+          alvos = alvos.slice(0, max_conversas);
+          const resultado = [];
+          for (const a of alvos) {
+            try {
+              const marcadas = await markChatRead(a.jid, a.nao_lidas);
+              resultado.push({ jid: a.jid, nome: a.nome, mensagens_marcadas: marcadas });
+            } catch (err) {
+              resultado.push({ jid: a.jid, nome: a.nome, erro: (err as Error).message });
+            }
+          }
+          console.log(`[lidas] ${new Date().toISOString()} -> ${resultado.length} conversa(s)`);
+          return {
+            conversas_processadas: resultado.length,
+            restantes: Math.max(pendentes - alvos.length, 0),
+            resultado,
+          };
+        })
+    );
+
+    server.registerTool(
+      "arquivar_conversa",
+      {
+        title: "Arquivar ou desarquivar conversas",
+        description:
+          "Arquiva (ou desarquiva, com arquivar=false) conversas do WhatsApp. Só use depois que o usuário " +
+          "confirmar quais conversas.",
+        inputSchema: {
+          contatos: z.array(z.string().min(3)).min(1).max(20).describe("Números ou JIDs das conversas"),
+          arquivar: z.boolean().default(true).describe("true arquiva, false desarquiva"),
+        },
+        annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+      },
+      async ({ contatos, arquivar }) =>
+        safe(async () => {
+          const resultado = [];
+          for (const c of contatos) {
+            const jid = toJid(c, DEFAULT_COUNTRY);
+            try {
+              const [ultima] = asArray(await evo.findMessages(jid, 1));
+              if (!ultima?.key?.id) throw new Error("Nenhuma mensagem encontrada nessa conversa");
+              await evo.archiveChat(
+                jid,
+                {
+                  key: { remoteJid: ultima.key.remoteJid ?? jid, fromMe: !!ultima.key.fromMe, id: String(ultima.key.id) },
+                  messageTimestamp: ultima.messageTimestamp,
+                },
+                arquivar
+              );
+              resultado.push({ jid, ok: true });
+            } catch (err) {
+              resultado.push({ jid, ok: false, erro: (err as Error).message });
+            }
+          }
+          return { arquivar, resultado };
+        })
     );
   }
 
