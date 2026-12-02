@@ -1,2 +1,73 @@
-# evo-mcp
-Servidor MCP remoto para usar a Evolution API (Whatspp) como conector no Claude
+# evo-mcp — WhatsApp (Evolution API) como conector do Claude
+
+Servidor MCP remoto que roda na VPS, na frente da Evolution API, e deixa o Claude usar o WhatsApp.
+
+## Ferramentas
+
+| Ferramenta | O que faz |
+|---|---|
+| `status_whatsapp` | Mostra se a instância está conectada |
+| `listar_conversas` | Lista as conversas recentes; filtra por nome/número ou só não lidas |
+| `ler_mensagens` | Lê as últimas mensagens de uma conversa (contato ou grupo) |
+| `buscar_contatos` | Busca contatos por nome ou número |
+| `verificar_numero` | Confere se um número tem WhatsApp |
+| `enviar_mensagem` | Envia uma mensagem de texto (some se `READ_ONLY=true`) |
+
+Feito para a **Evolution API v2**. Nenhum segredo fica neste repositório: tudo vai para o `.env` na VPS.
+
+## Instalação (um comando)
+
+Na VPS, como root:
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/rainbowimportados-ops/evo-mcp/main/install.sh)
+```
+
+O instalador:
+1. instala o Docker, se faltar;
+2. baixa o código em `/opt/evo-mcp`;
+3. pergunta a instância, a apikey da Evolution e o token do Cloudflare Tunnel (opcional), e gera o segredo do conector;
+4. testa a Evolution, sobe os containers e mostra a URL do conector.
+
+Rodar o mesmo comando de novo atualiza o código e mantém o `.env`.
+
+## HTTPS com Cloudflare Tunnel
+
+O domínio fica no Cloudflare, então o acesso público é por um túnel, sem abrir porta na VPS.
+
+1. Cloudflare → Zero Trust → Networks → Tunnels → **Create a tunnel** (Cloudflared), nome `evo-mcp`.
+2. Copie o token (a parte depois de `--token` no comando que o Cloudflare mostra).
+3. Em **Public Hostname**: subdomínio `mcp`, domínio `crmblpglobal.com`, serviço `HTTP` → `evo-mcp:3000`.
+4. Na VPS, coloque o token em `CF_TUNNEL_TOKEN` no `/opt/evo-mcp/.env` e rode:
+   ```bash
+   cd /opt/evo-mcp && docker compose --profile tunnel up -d
+   ```
+
+Teste: `https://mcp.crmblpglobal.com/health` deve responder `{"ok":true}`.
+
+## Adicionar no Claude
+
+1. Customize → Connectors → **Add custom connector**
+2. Nome: `WhatsApp`
+3. URL: `https://mcp.crmblpglobal.com/mcp/SEU_MCP_SECRET` (o instalador mostra a URL pronta; para ver de novo: `grep MCP_SECRET /opt/evo-mcp/.env`)
+4. Deixe OAuth em branco e clique em **Add**
+
+Se a sua conta mostrar a seção **Request headers**, dá para usar `https://mcp.crmblpglobal.com/mcp` com o cabeçalho `Authorization: Bearer SEU_MCP_SECRET`.
+
+## Segurança
+
+- Trate a URL com o segredo como senha: quem tiver ela lê e manda mensagens pelo seu número.
+- Se vazar: gere outro com `openssl rand -hex 32`, troque `MCP_SECRET` no `.env`, rode `docker compose --profile tunnel up -d` e recadastre o conector.
+- `READ_ONLY=true` tira o envio por completo.
+- `MAX_SENDS_PER_HOUR` limita os envios por hora (padrão 30). O contador zera quando o container reinicia.
+- Cada envio fica no log (`docker compose logs evo-mcp`), com número e tamanho, sem o texto.
+- O servidor instrui o Claude a mostrar destinatário e texto e esperar sua confirmação antes de enviar.
+
+## Comandos úteis
+
+```bash
+cd /opt/evo-mcp
+docker compose --profile tunnel ps          # status
+docker compose logs --tail=50 evo-mcp       # logs
+docker compose --profile tunnel restart     # reiniciar
+```

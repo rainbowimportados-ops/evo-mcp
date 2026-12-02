@@ -1,0 +1,110 @@
+#!/usr/bin/env bash
+# Instalador do evo-mcp (WhatsApp/Evolution API como conector do Claude)
+# Uso na VPS, como root:
+#   bash <(curl -fsSL https://raw.githubusercontent.com/rainbowimportados-ops/evo-mcp/main/install.sh)
+# Rodar de novo atualiza o código e mantém o .env existente.
+set -euo pipefail
+
+REPO="rainbowimportados-ops/evo-mcp"
+DIR="/opt/evo-mcp"
+DEFAULT_EVO_URL="https://evo.crmblpglobal.com"
+
+say()  { printf '\n\033[1;32m==> %s\033[0m\n' "$*"; }
+warn() { printf '\n\033[1;33m[!] %s\033[0m\n' "$*"; }
+die()  { printf '\n\033[1;31m[x] %s\033[0m\n' "$*"; exit 1; }
+ask()  { local __v; read -r -p "$1" __v < /dev/tty; printf '%s' "$__v"; }
+ask_secret() { local __v; read -r -s -p "$1" __v < /dev/tty; echo > /dev/tty; printf '%s' "$__v"; }
+
+[ "$(id -u)" -eq 0 ] || die "Rode como root."
+
+# ---------- Docker ----------
+if ! command -v docker >/dev/null 2>&1; then
+  say "Instalando Docker"
+  if command -v dnf >/dev/null 2>&1; then
+    dnf -y install dnf-plugins-core
+    dnf config-manager --add-repo https://download.docker.com/linux/centos/docker-ce.repo
+    dnf -y install docker-ce docker-ce-cli containerd.io docker-compose-plugin
+  else
+    curl -fsSL https://get.docker.com | sh
+  fi
+fi
+systemctl enable --now docker >/dev/null 2>&1 || true
+docker compose version >/dev/null 2>&1 || die "docker compose não encontrado. Instale o docker-compose-plugin."
+
+# ---------- Código ----------
+say "Baixando o código em $DIR"
+mkdir -p "$DIR"
+TMP="$(mktemp -d)"
+curl -fsSL "https://github.com/$REPO/archive/refs/heads/main.tar.gz" | tar -xz -C "$TMP" --strip-components=1
+[ -f "$DIR/.env" ] && cp "$DIR/.env" "$TMP/.env.keep"
+cp -a "$TMP/." "$DIR/"
+[ -f "$TMP/.env.keep" ] && mv "$DIR/.env.keep" "$DIR/.env"
+rm -rf "$TMP"
+cd "$DIR"
+
+# ---------- .env ----------
+if [ ! -f .env ]; then
+  say "Configuração (o que você digitar fica só na VPS, em $DIR/.env)"
+  EVO_URL="$(ask "URL da Evolution API [$DEFAULT_EVO_URL]: ")"
+  EVO_URL="${EVO_URL:-$DEFAULT_EVO_URL}"
+  EVO_INSTANCE="$(ask "Nome da instância do WhatsApp (como aparece no manager): ")"
+  [ -n "$EVO_INSTANCE" ] || die "Instância é obrigatória."
+  EVO_KEY="$(ask_secret "API key da Evolution (não aparece ao digitar): ")"
+  [ -n "$EVO_KEY" ] || die "API key é obrigatória."
+  CF_TOKEN="$(ask_secret "Token do Cloudflare Tunnel (Enter para pular por enquanto): ")"
+  SECRET="$(openssl rand -hex 32 2>/dev/null || head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+
+  umask 077
+  cat > .env <<EOF
+EVOLUTION_API_URL=$EVO_URL
+EVOLUTION_API_KEY=$EVO_KEY
+EVOLUTION_INSTANCE=$EVO_INSTANCE
+MCP_SECRET=$SECRET
+CF_TUNNEL_TOKEN=$CF_TOKEN
+READ_ONLY=false
+MAX_SENDS_PER_HOUR=30
+DEFAULT_COUNTRY_CODE=55
+PORT=3000
+EOF
+  chmod 600 .env
+fi
+
+# shellcheck disable=SC1091
+set -a; . ./.env; set +a
+
+# ---------- Teste da Evolution ----------
+say "Testando acesso à Evolution"
+STATE="$(curl -fsS -m 15 -H "apikey: $EVOLUTION_API_KEY" "$EVOLUTION_API_URL/instance/connectionState/$EVOLUTION_INSTANCE" 2>&1 || true)"
+echo "$STATE"
+echo "$STATE" | grep -q '"state"' || warn "A Evolution não respondeu como esperado. Confira URL, apikey e instância em $DIR/.env e rode o instalador de novo."
+
+# ---------- Subir ----------
+PROFILE_ARGS=()
+if [ -n "${CF_TUNNEL_TOKEN:-}" ]; then PROFILE_ARGS=(--profile tunnel); fi
+say "Subindo os containers"
+docker compose "${PROFILE_ARGS[@]}" up -d --build
+
+sleep 3
+if curl -fsS -m 5 http://127.0.0.1:3000/health >/dev/null; then
+  say "evo-mcp rodando"
+else
+  warn "O evo-mcp não respondeu. Veja: cd $DIR && docker compose logs --tail=50"
+fi
+
+# ---------- Diagnóstico ----------
+say "Diagnóstico (pode mandar isto para o Claude; não contém segredos)"
+echo "Docker: $(docker --version)"
+echo "Containers:"; docker ps --format '  {{.Names}}  {{.Image}}  {{.Ports}}'
+echo "Portas 80/443/8080 em uso:"; (ss -ltnp 2>/dev/null | grep -E ':(80|443|8080)\s' || echo "  nenhuma") | sed 's/^/  /'
+echo "Tunnel Cloudflare: $([ -n "${CF_TUNNEL_TOKEN:-}" ] && echo configurado || echo 'não configurado ainda')"
+
+cat <<EOF
+
+------------------------------------------------------------
+URL do conector para colar no Claude (trate como SENHA):
+
+  https://mcp.crmblpglobal.com/mcp/$MCP_SECRET
+
+Ver de novo depois:  grep MCP_SECRET $DIR/.env
+------------------------------------------------------------
+EOF

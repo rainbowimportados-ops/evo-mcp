@@ -1,0 +1,24 @@
+services:
+  evo-mcp:
+    build: .
+    container_name: evo-mcp
+    restart: unless-stopped
+    env_file: .env
+    # Só escuta no localhost da VPS. O acesso público vem pelo Cloudflare Tunnel (abaixo).
+    ports:
+      - "127.0.0.1:3000:3000"
+
+  # Cloudflare Tunnel: publica https://mcp.crmblpglobal.com sem abrir porta na VPS.
+  # Sobe só com: docker compose --profile tunnel up -d
+  # No Cloudflare, o Public Hostname do túnel deve apontar para: http://evo-mcp:3000
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: evo-mcp-tunnel
+    restart: unless-stopped
+    command: tunnel --no-autoupdate run
+    environment:
+      - TUNNEL_TOKEN=${CF_TUNNEL_TOKEN:-}
+    depends_on:
+      - evo-mcp
+    profiles:
+      - tunnel
