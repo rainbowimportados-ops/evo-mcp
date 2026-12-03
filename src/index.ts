@@ -14,6 +14,8 @@ import {
   tsToIso,
 } from "./evolution.js";
 import { TRANSCRIBE_NOT_CONFIGURED, transcribeAudio, transcribeConfigFromEnv } from "./transcribe.js";
+import { mediaInfo, pdfText, stripDataUrl } from "./media.js";
+import { serverDiagnostics, APP_VERSION } from "./diagnostics.js";
 
 // ---------------- configuração ----------------
 
@@ -326,13 +328,14 @@ function buildServer(): McpServer {
   server.registerTool(
     "ver_midia",
     {
-      title: "Ver fotos de uma conversa",
+      title: "Ver fotos e PDFs de uma conversa",
       description:
-        "Baixa e mostra as imagens (fotos, prints, comprovantes) de mensagens específicas de uma conversa, para " +
-        "você ler o que está nelas. Passe os 'ids' das mensagens do tipo imageMessage que aparecem em ler_mensagens.",
+        "Abre a mídia de mensagens específicas de uma conversa: fotos, prints e comprovantes voltam como imagem " +
+        "para você ler; PDFs (comprovantes, boletos, contratos) voltam com o texto extraído. Passe os 'ids' das " +
+        "mensagens de imagem ou documento que aparecem em ler_mensagens. Para áudios use transcrever_audios.",
       inputSchema: {
         contato: z.string().min(3).describe("Número ou JID da conversa"),
-        ids: z.array(z.string().min(1)).min(1).max(6).describe("IDs das mensagens de imagem (até 6)"),
+        ids: z.array(z.string().min(1)).min(1).max(6).describe("IDs das mensagens de imagem ou PDF (até 6)"),
       },
       annotations: { readOnlyHint: true, openWorldHint: true },
     },
@@ -350,11 +353,17 @@ function buildServer(): McpServer {
             content.push({ type: "text", text: `${id}: mensagem não encontrada nas últimas 100 da conversa.` });
             continue;
           }
-          const legenda = m?.message?.imageMessage?.caption ?? "";
-          const info = `${id} · ${tsToIso(m.messageTimestamp)} · ${m.key.fromMe ? "enviada por mim" : "recebida"}` +
-            (legenda ? ` · legenda: ${legenda}` : "");
-          if (!m?.message?.imageMessage) {
-            content.push({ type: "text", text: `${info}: não é uma imagem (${m.messageType}).` });
+          const info = mediaInfo(m);
+          const head =
+            `${id} · ${tsToIso(m.messageTimestamp)} · ${m.key.fromMe ? "enviada por mim" : "recebida"}` +
+            (info?.fileName ? ` · arquivo: ${info.fileName}` : "") +
+            (info?.caption ? ` · legenda: ${info.caption}` : "");
+          if (!info || (info.kind !== "image" && info.kind !== "pdf")) {
+            content.push({
+              type: "text",
+              text: `${head}: ${info ? `é ${info.kind} (${info.mimetype}), não imagem nem PDF.` : "não tem mídia."}` +
+                (info?.kind === "audio" ? " Use transcrever_audios." : ""),
+            });
             continue;
           }
           try {
@@ -364,20 +373,40 @@ function buildServer(): McpServer {
               id,
             });
             if (!media?.base64) throw new Error("a Evolution não devolveu o arquivo (pode ter expirado)");
-            const data = media.base64.replace(/^data:[^,]+,/, "");
-            const mimeType = (media.mimetype ?? m.message.imageMessage.mimetype ?? "image/jpeg").split(";")[0].trim();
-            content.push({ type: "text", text: info });
-            content.push({ type: "image", data, mimeType });
+            if (info.kind === "image") {
+              const mimeType = String(media.mimetype ?? info.mimetype).split(";")[0].trim() || "image/jpeg";
+              content.push({ type: "text", text: head });
+              content.push({ type: "image", data: stripDataUrl(media.base64), mimeType });
+            } else {
+              const pdf = await pdfText(media.base64);
+              const corpo = pdf.texto
+                ? pdf.texto + (pdf.cortado ? "\n[...texto cortado; PDF muito longo]" : "")
+                : "(PDF sem texto selecionável, provavelmente escaneado. Peça para reenviar como foto.)";
+              content.push({ type: "text", text: `${head} · PDF com ${pdf.paginas} página(s):\n${corpo}` });
+            }
           } catch (err) {
-            content.push({ type: "text", text: `${info}: erro ao baixar (${(err as Error).message}).` });
+            content.push({ type: "text", text: `${head}: erro ao abrir (${(err as Error).message}).` });
           }
         }
-        console.log(`[mídia] ${new Date().toISOString()} -> ${ids.length} imagem(ns) de ${jid}`);
+        console.log(`[mídia] ${new Date().toISOString()} -> ${ids.length} arquivo(s) de ${jid}`);
         return { content };
       } catch (err) {
         return fail((err as Error).message);
       }
     }
+  );
+
+  server.registerTool(
+    "diagnostico_servidor",
+    {
+      title: "Diagnóstico do servidor",
+      description:
+        "Mostra a saúde do servidor do conector na VPS: versão em execução, memória da VPS, se a transcrição " +
+        "(Whisper/Groq) está respondendo e as últimas linhas do log de atualização automática.",
+      inputSchema: {},
+      annotations: { readOnlyHint: true, openWorldHint: false },
+    },
+    async () => safe(() => serverDiagnostics())
   );
 
   server.registerTool(
@@ -594,7 +623,7 @@ for (const path of ["/mcp", "/mcp/:secret"]) {
   app.delete(path, auth, methodNotAllowed);
 }
 
-app.get("/health", (_req, res) => res.json({ ok: true }));
+app.get("/health", (_req, res) => res.json({ ok: true, version: APP_VERSION }));
 
 app.listen(PORT, () => {
   console.log(

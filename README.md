@@ -9,7 +9,8 @@ Servidor MCP remoto que roda na VPS, na frente da Evolution API, e deixa o Claud
 | `status_whatsapp` | Mostra se a instância está conectada |
 | `listar_conversas` | Lista as conversas recentes; filtra por nome/número, só não lidas ou só arquivadas |
 | `ler_mensagens` | Lê as últimas mensagens de uma conversa (contato ou grupo) |
-| `ver_midia` | Mostra as fotos/prints de mensagens específicas (ex.: comprovantes) |
+| `ver_midia` | Abre fotos/prints (como imagem) e PDFs (texto extraído) de mensagens específicas, ex.: comprovantes |
+| `diagnostico_servidor` | Versão em execução, memória da VPS, status da transcrição e log da atualização automática |
 | `transcrever_audios` | Baixa e transcreve os áudios de uma conversa (precisa de chave de transcrição, veja abaixo) |
 | `buscar_contatos` | Busca contatos por nome ou número |
 | `verificar_numero` | Confere se um número tem WhatsApp |
@@ -67,7 +68,7 @@ Se houver commit novo, a VPS baixa, recompila e reinicia sozinha, sem precisar a
 Se a versão nova não responder no `/health`, ela volta para a anterior automaticamente.
 
 ```bash
-tail -n 20 /var/log/evo-mcp-update.log       # o que foi atualizado e quando
+tail -n 20 /opt/evo-mcp/logs/update.log       # o que foi atualizado e quando
 systemctl list-timers evo-mcp-update.timer   # próxima verificação
 /opt/evo-mcp/update.sh --force               # forçar uma atualização agora
 ```

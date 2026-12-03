@@ -1,9 +1,15 @@
 services:
   evo-mcp:
-    build: .
+    build:
+      context: .
+      args:
+        APP_VERSION: ${APP_VERSION:-dev}
     container_name: evo-mcp
     restart: unless-stopped
     env_file: .env
+    # Log da atualização automática, só leitura, para a ferramenta diagnostico_servidor
+    volumes:
+      - ./logs:/app/host-logs:ro
     # Só escuta no localhost da VPS. O acesso público vem pelo Cloudflare Tunnel (abaixo).
     ports:
       - "127.0.0.1:3000:3000"
@@ -20,6 +26,10 @@ services:
       - ASR_MODEL=${WHISPER_MODEL:-small}
       - ASR_DEVICE=cpu
       - MODEL_IDLE_TIMEOUT=600
+    # Teto de memória: se o Whisper passar disso, cai só ele (e volta sozinho),
+    # sem derrubar a Evolution, o conector ou o túnel.
+    mem_limit: ${WHISPER_MEM_LIMIT:-1500m}
+    memswap_limit: ${WHISPER_MEM_LIMIT:-1500m}
     volumes:
       - whisper-cache:/root/.cache
 

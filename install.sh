@@ -154,6 +154,14 @@ echo "$STATE" | grep -q '"state"' || warn "A Evolution não respondeu como esper
 # ---------- Subir ----------
 PROFILE_ARGS=()
 if [ -n "${CF_TUNNEL_TOKEN:-}" ]; then PROFILE_ARGS=(--profile tunnel); fi
+# Versão instalada (aparece no /health e no diagnóstico) e pasta do log de atualização
+mkdir -p "$DIR/logs"
+APP_VERSION="$(curl -fsSL -m 20 -H 'Accept: application/vnd.github.sha' \
+  "https://api.github.com/repos/$REPO/commits/main" 2>/dev/null || true)"
+[[ "$APP_VERSION" =~ ^[0-9a-f]{40}$ ]] || APP_VERSION="$(timeout 30 git ls-remote "https://github.com/$REPO.git" refs/heads/main 2>/dev/null | cut -f1 || true)"
+export APP_VERSION="${APP_VERSION:-dev}"
+rm -f "$DIR/.failed"
+
 say "Subindo os containers"
 docker compose "${PROFILE_ARGS[@]}" up -d --build
 
@@ -166,8 +174,7 @@ fi
 
 # ---------- Atualização automática ----------
 # Registra a versão instalada e liga um timer que confere o GitHub a cada 5 minutos.
-curl -fsSL -m 20 -H 'Accept: application/vnd.github.sha' \
-  "https://api.github.com/repos/$REPO/commits/main" > "$DIR/.version" 2>/dev/null || rm -f "$DIR/.version"
+if [[ "$APP_VERSION" =~ ^[0-9a-f]{40}$ ]]; then echo "$APP_VERSION" > "$DIR/.version"; else rm -f "$DIR/.version"; fi
 chmod +x "$DIR/update.sh"
 
 if command -v systemctl >/dev/null 2>&1; then
@@ -195,10 +202,10 @@ WantedBy=timers.target
 EOF
   systemctl daemon-reload
   systemctl enable --now evo-mcp-update.timer >/dev/null
-  say "Atualização automática ligada (a cada 5 min). Log: /var/log/evo-mcp-update.log"
+  say "Atualização automática ligada (a cada 5 min). Log: $DIR/logs/update.log"
 else
   ( crontab -l 2>/dev/null | grep -v 'evo-mcp/update.sh'; echo "*/5 * * * * $DIR/update.sh >/dev/null 2>&1" ) | crontab -
-  say "Atualização automática ligada via cron (a cada 5 min). Log: /var/log/evo-mcp-update.log"
+  say "Atualização automática ligada via cron (a cada 5 min). Log: $DIR/logs/update.log"
 fi
 
 # ---------- Diagnóstico ----------
