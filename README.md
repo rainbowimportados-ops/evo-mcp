@@ -9,6 +9,7 @@ Servidor MCP remoto que roda na VPS, na frente da Evolution API, e deixa o Claud
 | `status_whatsapp` | Mostra se a instância está conectada |
 | `listar_conversas` | Lista as conversas recentes; filtra por nome/número, só não lidas ou só arquivadas |
 | `ler_mensagens` | Lê as últimas mensagens de uma conversa (contato ou grupo) |
+| `transcrever_audios` | Baixa e transcreve os áudios de uma conversa (precisa de chave de transcrição, veja abaixo) |
 | `buscar_contatos` | Busca contatos por nome ou número |
 | `verificar_numero` | Confere se um número tem WhatsApp |
 | `enviar_mensagem` | Envia uma mensagem de texto (some se `READ_ONLY=true`) |
@@ -32,6 +33,32 @@ O instalador:
 4. testa a Evolution, sobe os containers e mostra a URL do conector.
 
 Rodar o mesmo comando de novo atualiza o código e mantém o `.env`.
+
+## Transcrição de áudios
+
+A ferramenta `transcrever_audios` baixa o áudio pela Evolution (`/chat/getBase64FromMediaMessage`) e
+transcreve com Whisper. Ela precisa de **uma** destas chaves no `/opt/evo-mcp/.env`:
+
+| Variável | Provedor | Modelo padrão |
+|---|---|---|
+| `GROQ_API_KEY` | Groq (recomendado: rápido e barato) — chave em console.groq.com/keys | `whisper-large-v3-turbo` |
+| `OPENAI_API_KEY` | OpenAI | `whisper-1` |
+| `TRANSCRIBE_API_URL` + `TRANSCRIBE_API_KEY` | Qualquer serviço compatível com `/audio/transcriptions` | `whisper-1` |
+
+Opcionais: `TRANSCRIBE_MODEL` (troca o modelo) e `TRANSCRIBE_LANGUAGE` (padrão `pt`).
+
+Depois de colocar a chave:
+
+```bash
+cd /opt/evo-mcp
+nano .env                                   # adicione, por exemplo: GROQ_API_KEY=gsk_...
+docker compose --profile tunnel up -d       # recria o container com a chave nova
+docker compose logs --tail=5 evo-mcp        # deve mostrar "transcrição: groq (...)"
+```
+
+Se a Evolution já tiver a transcrição própria ligada (OpenAI no manager), o texto dela é usado direto.
+As transcrições ficam em cache na memória do container, então pedir o mesmo áudio de novo não custa nada.
+O áudio não é salvo em disco.
 
 ## Atualização automática
 

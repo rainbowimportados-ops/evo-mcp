@@ -7,11 +7,13 @@ import {
   EvolutionClient,
   asArray,
   chatArchived,
+  isAudioMessage,
   messageText,
   toJid,
   toSendNumber,
   tsToIso,
 } from "./evolution.js";
+import { TRANSCRIBE_NOT_CONFIGURED, transcribeAudio, transcribeConfigFromEnv } from "./transcribe.js";
 
 // ---------------- configuração ----------------
 
@@ -43,6 +45,43 @@ const evo = new EvolutionClient({
   apiKey: EVOLUTION_API_KEY,
   instance: EVOLUTION_INSTANCE,
 });
+
+const TRANSCRIBE = transcribeConfigFromEnv();
+const TRANSCRIBE_LANGUAGE = process.env.TRANSCRIBE_LANGUAGE ?? "pt";
+
+// ---------------- transcrição de áudios (com cache em memória) ----------------
+
+const transcriptCache = new Map<string, string>();
+const TRANSCRIPT_CACHE_MAX = 500;
+
+/** Transcrição já pronta: a da própria Evolution (speechToText) ou a do cache. */
+function knownTranscript(m: any): string | undefined {
+  const id = m?.key?.id ? String(m.key.id) : "";
+  const fromEvo = m?.message?.speechToText ?? m?.speechToText;
+  if (typeof fromEvo === "string" && fromEvo.trim()) return fromEvo.trim();
+  return id ? transcriptCache.get(id) : undefined;
+}
+
+async function transcribeMessage(m: any, jid: string): Promise<string> {
+  const known = knownTranscript(m);
+  if (known) return known;
+  if (!TRANSCRIBE) throw new Error(TRANSCRIBE_NOT_CONFIGURED);
+  const id = String(m.key.id);
+  const media = await evo.getBase64FromMediaMessage({
+    remoteJid: m.key.remoteJid ?? jid,
+    fromMe: !!m.key.fromMe,
+    id,
+  });
+  if (!media?.base64) throw new Error("A Evolution não devolveu o arquivo do áudio (pode ter expirado).");
+  const mimetype = media.mimetype ?? m?.message?.audioMessage?.mimetype ?? "audio/ogg";
+  const text = await transcribeAudio(TRANSCRIBE, media.base64, mimetype, TRANSCRIBE_LANGUAGE);
+  if (transcriptCache.size >= TRANSCRIPT_CACHE_MAX) {
+    const oldest = transcriptCache.keys().next().value;
+    if (oldest !== undefined) transcriptCache.delete(oldest);
+  }
+  transcriptCache.set(id, text);
+  return text;
+}
 
 // ---------------- limite de envios (freio de segurança) ----------------
 
@@ -189,14 +228,95 @@ function buildServer(): McpServer {
         const jid = toJid(contato, DEFAULT_COUNTRY);
         const msgs = asArray(await evo.findMessages(jid, limite));
         const out = msgs
-          .map((m: any) => ({
+          .map((m: any) => {
+            const audio = isAudioMessage(m);
+            const transcricao = audio ? knownTranscript(m) : undefined;
+            return {
+              id: m.key?.id ?? null,
+              data: tsToIso(m.messageTimestamp),
+              de: m.key?.fromMe ? "eu" : m.pushName ?? m.key?.participant ?? jid,
+              tipo: m.messageType,
+              texto: transcricao ? `[áudio transcrito] ${transcricao}` : messageText(m),
+              ...(audio ? { duracao_s: Number(m.message?.audioMessage?.seconds) || null } : {}),
+            };
+          })
+          .sort((a, b) => (a.data ?? "").localeCompare(b.data ?? ""));
+        return { jid, quantidade: out.length, mensagens: out };
+      })
+  );
+
+  server.registerTool(
+    "transcrever_audios",
+    {
+      title: "Transcrever áudios de uma conversa",
+      description:
+        "Baixa e transcreve (em texto) os áudios/mensagens de voz de uma conversa. Por padrão transcreve os " +
+        "áudios entre as últimas 'limite' mensagens; passe 'ids' (o campo id de ler_mensagens) para áudios " +
+        "específicos. Use 'somente_recebidos' para ignorar os áudios que o próprio usuário mandou. " +
+        "Devolve a conversa em ordem, com os áudios já transcritos no lugar.",
+      inputSchema: {
+        contato: z.string().min(3).describe("Número ou JID da conversa"),
+        limite: z.number().int().min(1).max(100).default(30).describe("Quantas mensagens recentes olhar (1-100)"),
+        ids: z.array(z.string().min(1)).max(20).optional().describe("IDs de mensagens de áudio específicas"),
+        somente_recebidos: z.boolean().default(false).describe("Transcreve só os áudios recebidos"),
+        max_audios: z.number().int().min(1).max(20).default(10).describe("Máximo de áudios por chamada"),
+      },
+      annotations: { readOnlyHint: true, openWorldHint: true },
+    },
+    async ({ contato, limite, ids, somente_recebidos, max_audios }) =>
+      safe(async () => {
+        const jid = toJid(contato, DEFAULT_COUNTRY);
+        const msgs = asArray(await evo.findMessages(jid, ids?.length ? 100 : limite)).sort((a: any, b: any) =>
+          (tsToIso(a.messageTimestamp) ?? "").localeCompare(tsToIso(b.messageTimestamp) ?? "")
+        );
+        const wanted = ids?.length ? new Set(ids) : null;
+        const isTarget = (m: any) =>
+          isAudioMessage(m) &&
+          m?.key?.id &&
+          (!wanted || wanted.has(String(m.key.id))) &&
+          (!somente_recebidos || !m.key.fromMe);
+
+        const targets = msgs.filter(isTarget);
+        if (!targets.length) {
+          throw new Error(
+            wanted ? "Nenhum áudio com esses IDs nas últimas 100 mensagens." : "Nenhum áudio nas mensagens olhadas."
+          );
+        }
+        const chosen = targets.slice(-max_audios);
+        const chosenIds = new Set(chosen.map((m: any) => String(m.key.id)));
+
+        const transcripts = new Map<string, { texto?: string; erro?: string }>();
+        for (const m of chosen) {
+          try {
+            transcripts.set(String(m.key.id), { texto: await transcribeMessage(m, jid) });
+          } catch (err) {
+            transcripts.set(String(m.key.id), { erro: (err as Error).message });
+          }
+        }
+
+        const conversa = (wanted ? chosen : msgs).map((m: any) => {
+          const id = m?.key?.id ? String(m.key.id) : null;
+          const t = id && chosenIds.has(id) ? transcripts.get(id) : undefined;
+          return {
+            id,
             data: tsToIso(m.messageTimestamp),
             de: m.key?.fromMe ? "eu" : m.pushName ?? m.key?.participant ?? jid,
             tipo: m.messageType,
-            texto: messageText(m),
-          }))
-          .sort((a, b) => (a.data ?? "").localeCompare(b.data ?? ""));
-        return { jid, quantidade: out.length, mensagens: out };
+            texto: t?.texto !== undefined ? `[áudio transcrito] ${t.texto || "(áudio sem fala)"}` : messageText(m),
+            ...(t?.erro ? { erro_transcricao: t.erro } : {}),
+            ...(isAudioMessage(m) ? { duracao_s: Number(m.message?.audioMessage?.seconds) || null } : {}),
+          };
+        });
+
+        console.log(`[transcrição] ${new Date().toISOString()} -> ${chosen.length} áudio(s) de ${jid}`);
+        return {
+          jid,
+          provedor: TRANSCRIBE?.provider ?? null,
+          audios_transcritos: [...transcripts.values()].filter((t) => t.texto !== undefined).length,
+          audios_com_erro: [...transcripts.values()].filter((t) => t.erro).length,
+          audios_nao_processados: targets.length - chosen.length,
+          conversa,
+        };
       })
   );
 
@@ -419,6 +539,7 @@ app.get("/health", (_req, res) => res.json({ ok: true }));
 app.listen(PORT, () => {
   console.log(
     `evo-mcp ouvindo na porta ${PORT} | instância "${EVOLUTION_INSTANCE}" | ` +
-      (READ_ONLY ? "SOMENTE LEITURA" : `envio liberado (máx. ${MAX_SENDS_PER_HOUR}/hora)`)
+      (READ_ONLY ? "SOMENTE LEITURA" : `envio liberado (máx. ${MAX_SENDS_PER_HOUR}/hora)`) +
+      ` | transcrição: ${TRANSCRIBE ? `${TRANSCRIBE.provider} (${TRANSCRIBE.model})` : "desligada (sem chave)"}`
   );
 });

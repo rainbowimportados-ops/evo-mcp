@@ -117,6 +117,7 @@ if [ ! -f .env ]; then
   [ -n "$EVO_INSTANCE" ] || die "Instância é obrigatória."
   say "Instância escolhida: $EVO_INSTANCE"
   CF_TOKEN="$(ask_secret "Token do Cloudflare Tunnel (Enter para pular por enquanto): ")"
+  GROQ_KEY="$(ask_secret "Chave da Groq para transcrever áudios (Enter para pular): ")"
   SECRET="$(openssl rand -hex 32 2>/dev/null || head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
 
   umask 077
@@ -126,6 +127,7 @@ EVOLUTION_API_KEY=$EVO_KEY
 EVOLUTION_INSTANCE=$EVO_INSTANCE
 MCP_SECRET=$SECRET
 CF_TUNNEL_TOKEN=$CF_TOKEN
+GROQ_API_KEY=$GROQ_KEY
 READ_ONLY=false
 MAX_SENDS_PER_HOUR=30
 DEFAULT_COUNTRY_CODE=55

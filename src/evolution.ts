@@ -21,10 +21,15 @@ export class EvolutionClient {
     this.base = cfg.baseUrl.replace(/\/+$/, "");
   }
 
-  private async call<T = unknown>(method: "GET" | "POST", path: string, body?: unknown): Promise<T> {
+  private async call<T = unknown>(
+    method: "GET" | "POST",
+    path: string,
+    body?: unknown,
+    timeoutMs?: number
+  ): Promise<T> {
     const url = `${this.base}${path}/${encodeURIComponent(this.cfg.instance)}`;
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), this.cfg.timeoutMs ?? 20000);
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs ?? this.cfg.timeoutMs ?? 20000);
     try {
       const res = await fetch(url, {
         method,
@@ -94,6 +99,21 @@ export class EvolutionClient {
   ) {
     return this.call<any>("POST", "/chat/archiveChat", { chat, lastMessage, archive });
   }
+
+  /** Baixa a mídia (áudio, imagem, documento) de uma mensagem em base64. */
+  getBase64FromMediaMessage(key: { remoteJid: string; fromMe: boolean; id: string }) {
+    return this.call<{ base64?: string; mimetype?: string; fileName?: string; size?: unknown }>(
+      "POST",
+      "/chat/getBase64FromMediaMessage",
+      { message: { key }, convertToMp4: false },
+      60000
+    );
+  }
+}
+
+/** Mensagens de voz/áudio. */
+export function isAudioMessage(m: any): boolean {
+  return m?.messageType === "audioMessage" || !!m?.message?.audioMessage;
 }
 
 /** Lê a marcação de arquivada que a Evolution devolver, se devolver alguma. */
