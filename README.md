@@ -37,28 +37,27 @@ Rodar o mesmo comando de novo atualiza o código e mantém o `.env`.
 ## Transcrição de áudios
 
 A ferramenta `transcrever_audios` baixa o áudio pela Evolution (`/chat/getBase64FromMediaMessage`) e
-transcreve com Whisper. Ela precisa de **uma** destas chaves no `/opt/evo-mcp/.env`:
+transcreve com Whisper.
+
+**Padrão, sem chave nenhuma:** o `docker-compose.yml` sobe junto o serviço `whisper`
+(whisper-asr-webservice, modelo `small`, na CPU), que roda na própria VPS e só é acessível pela rede
+interna do Docker. A atualização automática já sobe ele; não precisa fazer nada. Na primeira vez ele
+baixa a imagem e o modelo (alguns minutos e ~2 GB de disco). Depois de 10 minutos parado, o modelo sai
+da memória.
+
+Opcional, para ficar mais rápido ou aliviar a VPS, use um serviço externo pondo uma chave no `.env`:
 
 | Variável | Provedor | Modelo padrão |
 |---|---|---|
-| `GROQ_API_KEY` | Groq (recomendado: rápido e barato) — chave em console.groq.com/keys | `whisper-large-v3-turbo` |
+| `GROQ_API_KEY` | Groq | `whisper-large-v3-turbo` |
 | `OPENAI_API_KEY` | OpenAI | `whisper-1` |
 | `TRANSCRIBE_API_URL` + `TRANSCRIBE_API_KEY` | Qualquer serviço compatível com `/audio/transcriptions` | `whisper-1` |
 
-Opcionais: `TRANSCRIBE_MODEL` (troca o modelo) e `TRANSCRIBE_LANGUAGE` (padrão `pt`).
+Outros ajustes: `WHISPER_MODEL` (modelo local: `base` mais leve, `medium` mais preciso),
+`TRANSCRIBE_MODEL`, `TRANSCRIBE_LANGUAGE` (padrão `pt`) e `WHISPER_LOCAL_URL=off` (desliga a transcrição local).
 
-Depois de colocar a chave:
-
-```bash
-cd /opt/evo-mcp
-nano .env                                   # adicione, por exemplo: GROQ_API_KEY=gsk_...
-docker compose --profile tunnel up -d       # recria o container com a chave nova
-docker compose logs --tail=5 evo-mcp        # deve mostrar "transcrição: groq (...)"
-```
-
-Se a Evolution já tiver a transcrição própria ligada (OpenAI no manager), o texto dela é usado direto.
-As transcrições ficam em cache na memória do container, então pedir o mesmo áudio de novo não custa nada.
-O áudio não é salvo em disco.
+Se a Evolution já tiver a transcrição própria ligada, o texto dela é usado direto. As transcrições ficam
+em cache na memória do container e o áudio não é salvo em disco.
 
 ## Atualização automática
 

@@ -117,7 +117,7 @@ if [ ! -f .env ]; then
   [ -n "$EVO_INSTANCE" ] || die "Instância é obrigatória."
   say "Instância escolhida: $EVO_INSTANCE"
   CF_TOKEN="$(ask_secret "Token do Cloudflare Tunnel (Enter para pular por enquanto): ")"
-  GROQ_KEY="$(ask_secret "Chave da Groq para transcrever áudios (Enter para pular): ")"
+  GROQ_KEY="$(ask_secret "Chave da Groq para transcrever áudios (Enter para usar o Whisper local da VPS): ")"
   SECRET="$(openssl rand -hex 32 2>/dev/null || head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
 
   umask 077

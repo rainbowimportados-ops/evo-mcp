@@ -8,6 +8,21 @@ services:
     ports:
       - "127.0.0.1:3000:3000"
 
+  # Whisper local: transcreve os áudios do WhatsApp na própria VPS, sem chave nem custo.
+  # Só o evo-mcp acessa (rede interna do Docker, sem porta aberta).
+  # O modelo "small" baixa uma vez (~500 MB) e fica no volume; sai da memória após 10 min parado.
+  whisper:
+    image: onerahmet/openai-whisper-asr-webservice:latest
+    container_name: evo-mcp-whisper
+    restart: unless-stopped
+    environment:
+      - ASR_ENGINE=faster_whisper
+      - ASR_MODEL=${WHISPER_MODEL:-small}
+      - ASR_DEVICE=cpu
+      - MODEL_IDLE_TIMEOUT=600
+    volumes:
+      - whisper-cache:/root/.cache
+
   # Cloudflare Tunnel: publica https://mcp.crmblpglobal.com sem abrir porta na VPS.
   # Sobe só com: docker compose --profile tunnel up -d
   # No Cloudflare, o Public Hostname do túnel deve apontar para: http://evo-mcp:3000
@@ -22,3 +37,6 @@ services:
       - evo-mcp
     profiles:
       - tunnel
+
+volumes:
+  whisper-cache:

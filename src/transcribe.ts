@@ -40,12 +40,16 @@ export function transcribeConfigFromEnv(env = process.env): TranscribeConfig | n
       provider: "openai",
     };
   }
+  // Sem chave: usa o Whisper local que roda na própria VPS (serviço "whisper" do docker-compose).
+  const local = (env.WHISPER_LOCAL_URL ?? "http://whisper:9000/v1").trim();
+  if (local && local !== "off") {
+    return { url: local.replace(/\/+$/, ""), key: "local", model: "whisper-1", provider: "whisper-local" };
+  }
   return null;
 }
 
 export const TRANSCRIBE_NOT_CONFIGURED =
-  "Transcrição não configurada. Coloque GROQ_API_KEY (ou OPENAI_API_KEY) no /opt/evo-mcp/.env da VPS " +
-  "e rode: cd /opt/evo-mcp && docker compose --profile tunnel up -d";
+  "Transcrição desligada (WHISPER_LOCAL_URL=off e nenhuma chave de transcrição no /opt/evo-mcp/.env).";
 
 function extensionFor(mimetype: string): string {
   const m = mimetype.toLowerCase();
@@ -74,15 +78,28 @@ export async function transcribeAudio(
   if (language) form.append("language", language);
   form.append("response_format", "json");
 
+  const isLocal = cfg.provider === "whisper-local";
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 120000);
+  // O Whisper local roda na CPU e, na primeira vez, ainda baixa o modelo: dá mais tempo.
+  const timer = setTimeout(() => ctrl.abort(), isLocal ? 300000 : 120000);
   try {
-    const res = await fetch(`${cfg.url}/audio/transcriptions`, {
-      method: "POST",
-      headers: { Authorization: `Bearer ${cfg.key}` },
-      body: form,
-      signal: ctrl.signal,
-    });
+    let res: Response;
+    try {
+      res = await fetch(`${cfg.url}/audio/transcriptions`, {
+        method: "POST",
+        headers: isLocal ? {} : { Authorization: `Bearer ${cfg.key}` },
+        body: form,
+        signal: ctrl.signal,
+      });
+    } catch (err) {
+      if (isLocal && (err as Error).name !== "AbortError") {
+        throw new Error(
+          "O Whisper local da VPS ainda não está no ar (na primeira vez ele leva alguns minutos para baixar). " +
+            "Tente de novo daqui a pouco."
+        );
+      }
+      throw err;
+    }
     const text = await res.text();
     if (!res.ok) throw new Error(`Transcrição (${cfg.provider}) falhou com ${res.status}: ${text.slice(0, 300)}`);
     try {
