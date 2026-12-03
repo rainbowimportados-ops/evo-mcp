@@ -142,9 +142,12 @@ const ARCHIVE_UNKNOWN =
 async function markChatRead(jid: string, unread: number): Promise<number> {
   const limit = Math.min(Math.max(unread, 1), 100);
   const msgs = asArray(await evo.findMessages(jid, limit));
+  // A Evolution às vezes devolve a mesma mensagem duas vezes; a API recusa IDs repetidos.
+  const seen = new Set<string>();
   const keys = msgs
     .filter((m: any) => m?.key?.id && !m.key.fromMe)
-    .map((m: any) => ({ remoteJid: m.key.remoteJid ?? jid, fromMe: false, id: String(m.key.id) }));
+    .map((m: any) => ({ remoteJid: m.key.remoteJid ?? jid, fromMe: false, id: String(m.key.id) }))
+    .filter((k) => (seen.has(k.id) ? false : (seen.add(k.id), true)));
   if (!keys.length) return 0;
   await evo.markMessageAsRead(keys);
   return keys.length;
