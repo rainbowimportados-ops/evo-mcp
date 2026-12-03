@@ -9,6 +9,7 @@ Servidor MCP remoto que roda na VPS, na frente da Evolution API, e deixa o Claud
 | `status_whatsapp` | Mostra se a instância está conectada |
 | `listar_conversas` | Lista as conversas recentes; filtra por nome/número, só não lidas ou só arquivadas |
 | `ler_mensagens` | Lê as últimas mensagens de uma conversa (contato ou grupo) |
+| `ver_midia` | Mostra as fotos/prints de mensagens específicas (ex.: comprovantes) |
 | `transcrever_audios` | Baixa e transcreve os áudios de uma conversa (precisa de chave de transcrição, veja abaixo) |
 | `buscar_contatos` | Busca contatos por nome ou número |
 | `verificar_numero` | Confere se um número tem WhatsApp |

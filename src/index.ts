@@ -324,6 +324,63 @@ function buildServer(): McpServer {
   );
 
   server.registerTool(
+    "ver_midia",
+    {
+      title: "Ver fotos de uma conversa",
+      description:
+        "Baixa e mostra as imagens (fotos, prints, comprovantes) de mensagens específicas de uma conversa, para " +
+        "você ler o que está nelas. Passe os 'ids' das mensagens do tipo imageMessage que aparecem em ler_mensagens.",
+      inputSchema: {
+        contato: z.string().min(3).describe("Número ou JID da conversa"),
+        ids: z.array(z.string().min(1)).min(1).max(6).describe("IDs das mensagens de imagem (até 6)"),
+      },
+      annotations: { readOnlyHint: true, openWorldHint: true },
+    },
+    async ({ contato, ids }) => {
+      try {
+        const jid = toJid(contato, DEFAULT_COUNTRY);
+        const msgs = asArray(await evo.findMessages(jid, 100));
+        const byId = new Map<string, any>();
+        for (const m of msgs) if (m?.key?.id && !byId.has(String(m.key.id))) byId.set(String(m.key.id), m);
+
+        const content: ({ type: "text"; text: string } | { type: "image"; data: string; mimeType: string })[] = [];
+        for (const id of ids) {
+          const m = byId.get(id);
+          if (!m) {
+            content.push({ type: "text", text: `${id}: mensagem não encontrada nas últimas 100 da conversa.` });
+            continue;
+          }
+          const legenda = m?.message?.imageMessage?.caption ?? "";
+          const info = `${id} · ${tsToIso(m.messageTimestamp)} · ${m.key.fromMe ? "enviada por mim" : "recebida"}` +
+            (legenda ? ` · legenda: ${legenda}` : "");
+          if (!m?.message?.imageMessage) {
+            content.push({ type: "text", text: `${info}: não é uma imagem (${m.messageType}).` });
+            continue;
+          }
+          try {
+            const media = await evo.getBase64FromMediaMessage({
+              remoteJid: m.key.remoteJid ?? jid,
+              fromMe: !!m.key.fromMe,
+              id,
+            });
+            if (!media?.base64) throw new Error("a Evolution não devolveu o arquivo (pode ter expirado)");
+            const data = media.base64.replace(/^data:[^,]+,/, "");
+            const mimeType = (media.mimetype ?? m.message.imageMessage.mimetype ?? "image/jpeg").split(";")[0].trim();
+            content.push({ type: "text", text: info });
+            content.push({ type: "image", data, mimeType });
+          } catch (err) {
+            content.push({ type: "text", text: `${info}: erro ao baixar (${(err as Error).message}).` });
+          }
+        }
+        console.log(`[mídia] ${new Date().toISOString()} -> ${ids.length} imagem(ns) de ${jid}`);
+        return { content };
+      } catch (err) {
+        return fail((err as Error).message);
+      }
+    }
+  );
+
+  server.registerTool(
     "buscar_contatos",
     {
       title: "Buscar contatos",
