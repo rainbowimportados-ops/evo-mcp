@@ -54,6 +54,9 @@ export async function serverDiagnostics() {
     conector_memoria: mb(mem.rss),
     transcricao,
     leitura_de_pdf: "ativa",
-    log_atualizacao: await tail(UPDATE_LOG, 15),
+    hospedagem: process.env.VERCEL ? "Vercel" : "VPS",
+    log_atualizacao: process.env.VERCEL
+      ? "não se aplica: a Vercel publica sozinha a cada commit na main"
+      : await tail(UPDATE_LOG, 15),
   };
 }

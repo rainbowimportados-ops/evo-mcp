@@ -41,7 +41,8 @@ export function transcribeConfigFromEnv(env = process.env): TranscribeConfig | n
     };
   }
   // Sem chave: usa o Whisper local que roda na própria VPS (serviço "whisper" do docker-compose).
-  const local = (env.WHISPER_LOCAL_URL ?? "http://whisper:9000/v1").trim();
+  // Na Vercel não existe o serviço "whisper": lá a transcrição precisa de uma chave (ex.: GROQ_API_KEY).
+  const local = (env.WHISPER_LOCAL_URL ?? (env.VERCEL ? "off" : "http://whisper:9000/v1")).trim();
   if (local && local !== "off") {
     return { url: local.replace(/\/+$/, ""), key: "local", model: "whisper-1", provider: "whisper-local" };
   }
@@ -49,7 +50,9 @@ export function transcribeConfigFromEnv(env = process.env): TranscribeConfig | n
 }
 
 export const TRANSCRIBE_NOT_CONFIGURED =
-  "Transcrição desligada (WHISPER_LOCAL_URL=off e nenhuma chave de transcrição no /opt/evo-mcp/.env).";
+  process.env.VERCEL
+    ? "Transcrição desligada: na Vercel, cadastre GROQ_API_KEY (ou OPENAI_API_KEY) em Settings → Environment Variables e faça um novo deploy."
+    : "Transcrição desligada (WHISPER_LOCAL_URL=off e nenhuma chave de transcrição no /opt/evo-mcp/.env).";
 
 function extensionFor(mimetype: string): string {
   const m = mimetype.toLowerCase();

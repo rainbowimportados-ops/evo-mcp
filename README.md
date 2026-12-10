@@ -87,6 +87,19 @@ O domínio fica no Cloudflare, então o acesso público é por um túnel, sem ab
 
 Teste: `https://mcp.crmblpglobal.com/health` deve responder `{"ok":true}`.
 
+## Rodar na Vercel (sem túnel)
+
+O projeto também roda na Vercel (pelo `Dockerfile`), conectando direto na Evolution em `https://evo.crmblpglobal.com`.
+
+1. Vercel → projeto `evo-mcp` → Settings → Environment Variables (Production):
+   `EVOLUTION_API_URL`, `EVOLUTION_INSTANCE`, `EVOLUTION_API_KEY`, `MCP_SECRET` (a "senha", 32+ caracteres)
+   e, para transcrever áudios, `GROQ_API_KEY` (na Vercel não existe o Whisper local).
+2. Settings → Deployment Protection: desligue a Vercel Authentication (senão o Claude/ChatGPT não entram).
+3. Faça um Redeploy. Teste `https://evo-mcp-three.vercel.app/health` → `{"ok":true}`.
+4. URL do conector (Claude e ChatGPT): `https://evo-mcp-three.vercel.app/mcp/SEU_MCP_SECRET`, sem OAuth.
+
+Se faltar alguma variável, o `/health` responde dizendo qual.
+
 ## Adicionar no Claude
 
 1. Customize → Connectors → **Add custom connector**

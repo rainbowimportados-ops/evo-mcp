@@ -19,28 +19,27 @@ import { serverDiagnostics, APP_VERSION } from "./diagnostics.js";
 
 // ---------------- configuração ----------------
 
-function required(name: string): string {
-  const v = process.env[name]?.trim();
-  if (!v) {
-    console.error(`Variável de ambiente obrigatória ausente: ${name}`);
-    process.exit(1);
-  }
-  return v;
-}
+// Variável faltando não derruba o servidor: o /health mostra o que falta e o /mcp responde 503.
+// (Na Vercel, sair com erro vira só "FUNCTION_INVOCATION_FAILED", sem dizer o motivo.)
+const REQUIRED_VARS = ["EVOLUTION_API_URL", "EVOLUTION_API_KEY", "EVOLUTION_INSTANCE", "MCP_SECRET"] as const;
+const env = (name: string) => process.env[name]?.trim() ?? "";
+const missingVars = REQUIRED_VARS.filter((n) => !env(n));
 
-const EVOLUTION_API_URL = required("EVOLUTION_API_URL");
-const EVOLUTION_API_KEY = required("EVOLUTION_API_KEY");
-const EVOLUTION_INSTANCE = required("EVOLUTION_INSTANCE");
-const MCP_SECRET = required("MCP_SECRET");
+const EVOLUTION_API_URL = env("EVOLUTION_API_URL");
+const EVOLUTION_API_KEY = env("EVOLUTION_API_KEY");
+const EVOLUTION_INSTANCE = env("EVOLUTION_INSTANCE");
+const MCP_SECRET = env("MCP_SECRET");
 const PORT = Number(process.env.PORT ?? 3000);
 const READ_ONLY = /^(1|true|sim|yes)$/i.test(process.env.READ_ONLY ?? "");
 const MAX_SENDS_PER_HOUR = Number(process.env.MAX_SENDS_PER_HOUR ?? 30);
 const DEFAULT_COUNTRY = process.env.DEFAULT_COUNTRY_CODE ?? "55";
 
-if (MCP_SECRET.length < 32) {
-  console.error("MCP_SECRET precisa ter pelo menos 32 caracteres. Gere com: openssl rand -hex 32");
-  process.exit(1);
-}
+const CONFIG_ERROR: string | null = missingVars.length
+  ? `Variáveis de ambiente ausentes: ${missingVars.join(", ")}`
+  : MCP_SECRET.length < 32
+    ? "MCP_SECRET precisa ter pelo menos 32 caracteres. Gere com: openssl rand -hex 32"
+    : null;
+if (CONFIG_ERROR) console.error(`Configuração incompleta: ${CONFIG_ERROR}`);
 
 const evo = new EvolutionClient({
   baseUrl: EVOLUTION_API_URL,
@@ -588,6 +587,10 @@ function secretMatches(candidate: string | undefined): boolean {
 
 // Aceita o segredo no caminho (/mcp/<segredo>) ou em "Authorization: Bearer <segredo>" em /mcp
 function auth(req: Request, res: Response, next: NextFunction) {
+  if (CONFIG_ERROR) {
+    res.status(503).json({ jsonrpc: "2.0", error: { code: -32002, message: "Servidor sem configuração completa" }, id: null });
+    return;
+  }
   const fromPath = typeof req.params.secret === "string" ? req.params.secret : undefined;
   const header = req.headers.authorization;
   const fromHeader = header?.startsWith("Bearer ") ? header.slice(7).trim() : undefined;
@@ -623,7 +626,13 @@ for (const path of ["/mcp", "/mcp/:secret"]) {
   app.delete(path, auth, methodNotAllowed);
 }
 
-app.get("/health", (_req, res) => res.json({ ok: true, version: APP_VERSION }));
+app.get("/health", (_req, res) => {
+  if (CONFIG_ERROR) {
+    res.status(503).json({ ok: false, version: APP_VERSION, erro: CONFIG_ERROR });
+    return;
+  }
+  res.json({ ok: true, version: APP_VERSION });
+});
 
 app.listen(PORT, () => {
   console.log(
