@@ -47,6 +47,97 @@ const evo = new EvolutionClient({
   instance: EVOLUTION_INSTANCE,
 });
 
+// ---------------- várias instâncias ----------------
+
+// Opcional: lista (separada por vírgula) das instâncias que o Claude pode usar além da padrão.
+// Vazio = todas as instâncias que a apikey enxerga.
+const ALLOWED_INSTANCES = env("EVOLUTION_ALLOWED_INSTANCES")
+  .split(",")
+  .map((s) => s.trim())
+  .filter(Boolean);
+
+/** Compara nomes sem acento, maiúsculas, espaços ou pontuação. */
+const normName = (s: string) =>
+  s
+    .normalize("NFD")
+    .replace(/[̀-ͯ]/g, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]/g, "");
+
+interface InstanceInfo {
+  nome: string;
+  status: string | null; // open | connecting | close
+  numero: string | null;
+  perfil: string | null;
+  padrao: boolean;
+}
+
+let instanceCache: { at: number; list: InstanceInfo[] } | null = null;
+
+async function listInstances(force = false): Promise<InstanceInfo[]> {
+  if (!force && instanceCache && Date.now() - instanceCache.at < 60_000) return instanceCache.list;
+  const raw = await evo.fetchInstances();
+  const allowed = new Set(ALLOWED_INSTANCES.map(normName));
+  const list = (Array.isArray(raw) ? raw : asArray(raw))
+    .map((it: any): InstanceInfo => {
+      const i = it?.instance ?? it ?? {};
+      const nome = String(it?.name ?? i.instanceName ?? i.name ?? "");
+      const owner = String(it?.ownerJid ?? i.owner ?? i.ownerJid ?? "");
+      return {
+        nome,
+        status: it?.connectionStatus ?? i.status ?? i.connectionStatus ?? null,
+        numero: owner ? owner.split("@")[0] : null,
+        perfil: it?.profileName ?? i.profileName ?? null,
+        padrao: normName(nome) === normName(EVOLUTION_INSTANCE),
+      };
+    })
+    .filter((i: InstanceInfo) => i.nome && (i.padrao || !allowed.size || allowed.has(normName(i.nome))));
+  instanceCache = { at: Date.now(), list };
+  return list;
+}
+
+/**
+ * Devolve o cliente da instância pedida (nome, parte única do nome ou número do WhatsApp).
+ * Sem 'instancia', usa a padrão (EVOLUTION_INSTANCE).
+ */
+async function getEvo(instancia?: string): Promise<EvolutionClient> {
+  const pedido = instancia?.trim();
+  if (!pedido || normName(pedido) === normName(EVOLUTION_INSTANCE)) return evo;
+  const list = await listInstances();
+  const want = normName(pedido);
+  const digits = pedido.replace(/\D/g, "");
+
+  let hit = list.find((i) => normName(i.nome) === want);
+  if (!hit && digits.length >= 8) {
+    const porNumero = list.filter((i) => i.numero && (i.numero.endsWith(digits) || digits.endsWith(i.numero)));
+    if (porNumero.length === 1) hit = porNumero[0];
+  }
+  if (!hit && want) {
+    const parcial = list.filter((i) => normName(i.nome).includes(want));
+    if (parcial.length > 1) {
+      throw new Error(
+        `"${pedido}" bate com mais de uma instância: ${parcial.map((i) => `"${i.nome}"`).join(", ")}. Use o nome completo.`
+      );
+    }
+    hit = parcial[0];
+  }
+  if (!hit) {
+    throw new Error(
+      `Instância "${pedido}" não encontrada ou não liberada. Disponíveis: ${list.map((i) => `"${i.nome}"`).join(", ")}.`
+    );
+  }
+  return evo.withInstance(hit.nome);
+}
+
+const instanciaParam = z
+  .string()
+  .min(1)
+  .optional()
+  .describe(
+    `Instância do WhatsApp a usar: nome (ex.: "Instituto Vert") ou número. Sem isso usa a padrão ("${EVOLUTION_INSTANCE}"). ` +
+      "Veja as opções com listar_instancias."
+  );
+
 const TRANSCRIBE = transcribeConfigFromEnv();
 const TRANSCRIBE_LANGUAGE = process.env.TRANSCRIBE_LANGUAGE ?? "pt";
 
@@ -63,12 +154,12 @@ function knownTranscript(m: any): string | undefined {
   return id ? transcriptCache.get(id) : undefined;
 }
 
-async function transcribeMessage(m: any, jid: string): Promise<string> {
+async function transcribeMessage(e: EvolutionClient, m: any, jid: string): Promise<string> {
   const known = knownTranscript(m);
   if (known) return known;
   if (!TRANSCRIBE) throw new Error(TRANSCRIBE_NOT_CONFIGURED);
   const id = String(m.key.id);
-  const media = await evo.getBase64FromMediaMessage({
+  const media = await e.getBase64FromMediaMessage({
     remoteJid: m.key.remoteJid ?? jid,
     fromMe: !!m.key.fromMe,
     id,
@@ -122,8 +213,8 @@ interface ChatInfo {
   ultima_mensagem?: string;
 }
 
-async function loadChats(): Promise<ChatInfo[]> {
-  const chats = asArray(await evo.findChats());
+async function loadChats(e: EvolutionClient): Promise<ChatInfo[]> {
+  const chats = asArray(await e.findChats());
   return chats.map((c: any) => ({
     nome: contactName(c) || null,
     jid: c.remoteJid ?? c.id,
@@ -140,9 +231,9 @@ const ARCHIVE_UNKNOWN =
   "marcação). Use o filtro por grupos ou passe os contatos/JIDs diretamente.";
 
 /** Marca como lidas as mensagens recebidas mais recentes de uma conversa. */
-async function markChatRead(jid: string, unread: number): Promise<number> {
+async function markChatRead(e: EvolutionClient, jid: string, unread: number): Promise<number> {
   const limit = Math.min(Math.max(unread, 1), 100);
-  const msgs = asArray(await evo.findMessages(jid, limit));
+  const msgs = asArray(await e.findMessages(jid, limit));
   // A Evolution às vezes devolve a mesma mensagem duas vezes; a API recusa IDs repetidos.
   const seen = new Set<string>();
   const keys = msgs
@@ -150,7 +241,7 @@ async function markChatRead(jid: string, unread: number): Promise<number> {
     .map((m: any) => ({ remoteJid: m.key.remoteJid ?? jid, fromMe: false, id: String(m.key.id) }))
     .filter((k) => (seen.has(k.id) ? false : (seen.add(k.id), true)));
   if (!keys.length) return 0;
-  await evo.markMessageAsRead(keys);
+  await e.markMessageAsRead(keys);
   return keys.length;
 }
 
@@ -161,8 +252,10 @@ function buildServer(): McpServer {
     { name: "evolution-whatsapp", version: "1.0.0" },
     {
       instructions:
-        `Acesso ao WhatsApp do usuário pela Evolution API (instância "${EVOLUTION_INSTANCE}"). ` +
-        "Use as ferramentas de leitura livremente. Antes de usar enviar_mensagem, mostre ao usuário o " +
+        `Acesso ao WhatsApp do usuário pela Evolution API. Instância padrão: "${EVOLUTION_INSTANCE}". ` +
+        "Há outras instâncias (outros números): veja com listar_instancias e passe 'instancia' nas ferramentas; " +
+        "sem 'instancia' tudo vai para a padrão. Quando o usuário falar de um número ou empresa específica, use a instância dela. " +
+        "Use as ferramentas de leitura livremente. Antes de usar enviar_mensagem, mostre ao usuário a instância (de qual número sai), o " +
         "destinatário e o texto exatos e espere a confirmação dele. Nunca envie a mesma mensagem para " +
         "vários contatos em massa." +
         (READ_ONLY ? " Este servidor está em modo somente leitura: não há envio." : ""),
@@ -174,10 +267,24 @@ function buildServer(): McpServer {
     {
       title: "Status da conexão do WhatsApp",
       description: "Mostra se a instância do WhatsApp na Evolution API está conectada (open), conectando ou desconectada.",
+      inputSchema: { instancia: instanciaParam },
+      annotations: { readOnlyHint: true, openWorldHint: false },
+    },
+    async ({ instancia }) => safe(async () => (await getEvo(instancia)).connectionState())
+  );
+
+  server.registerTool(
+    "listar_instancias",
+    {
+      title: "Listar instâncias do WhatsApp",
+      description:
+        "Lista as instâncias (números de WhatsApp) da Evolution que este conector pode usar, com status " +
+        "(open = conectada, close = desconectada), número e nome do perfil. Use o nome no parâmetro 'instancia' das outras ferramentas.",
       inputSchema: {},
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
-    async () => safe(() => evo.connectionState())
+    async () =>
+      safe(async () => ({ padrao: EVOLUTION_INSTANCE, instancias: await listInstances(true) }))
   );
 
   server.registerTool(
@@ -192,12 +299,14 @@ function buildServer(): McpServer {
         busca: z.string().optional().describe("Filtra por parte do nome ou do número"),
         somente_nao_lidas: z.boolean().default(false).describe("Retorna só conversas com mensagens não lidas"),
         somente_arquivadas: z.boolean().default(false).describe("Retorna só conversas arquivadas"),
+        instancia: instanciaParam,
       },
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
-    async ({ limite, busca, somente_nao_lidas, somente_arquivadas }) =>
+    async ({ limite, busca, somente_nao_lidas, somente_arquivadas, instancia }) =>
       safe(async () => {
-        let list = await loadChats();
+        const e = await getEvo(instancia);
+        let list = await loadChats(e);
         const termo = busca?.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
         if (termo) {
           list = list.filter((c) =>
@@ -210,7 +319,7 @@ function buildServer(): McpServer {
           list = list.filter((c) => c.arquivada === true);
         }
         list.sort((a, b) => (b.ultima_atividade ?? "").localeCompare(a.ultima_atividade ?? ""));
-        return { total_encontrado: list.length, conversas: list.slice(0, limite) };
+        return { instancia: e.instance, total_encontrado: list.length, conversas: list.slice(0, limite) };
       })
   );
 
@@ -224,13 +333,15 @@ function buildServer(): McpServer {
       inputSchema: {
         contato: z.string().min(3).describe("Número ou JID da conversa"),
         limite: z.number().int().min(1).max(100).default(20).describe("Quantas mensagens retornar (1-100)"),
+        instancia: instanciaParam,
       },
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
-    async ({ contato, limite }) =>
+    async ({ contato, limite, instancia }) =>
       safe(async () => {
+        const e = await getEvo(instancia);
         const jid = toJid(contato, DEFAULT_COUNTRY);
-        const msgs = asArray(await evo.findMessages(jid, limite));
+        const msgs = asArray(await e.findMessages(jid, limite));
         const out = msgs
           .map((m: any) => {
             const audio = isAudioMessage(m);
@@ -245,7 +356,7 @@ function buildServer(): McpServer {
             };
           })
           .sort((a, b) => (a.data ?? "").localeCompare(b.data ?? ""));
-        return { jid, quantidade: out.length, mensagens: out };
+        return { instancia: e.instance, jid, quantidade: out.length, mensagens: out };
       })
   );
 
@@ -264,13 +375,15 @@ function buildServer(): McpServer {
         ids: z.array(z.string().min(1)).max(20).optional().describe("IDs de mensagens de áudio específicas"),
         somente_recebidos: z.boolean().default(false).describe("Transcreve só os áudios recebidos"),
         max_audios: z.number().int().min(1).max(20).default(10).describe("Máximo de áudios por chamada"),
+        instancia: instanciaParam,
       },
       annotations: { readOnlyHint: true, openWorldHint: true },
     },
-    async ({ contato, limite, ids, somente_recebidos, max_audios }) =>
+    async ({ contato, limite, ids, somente_recebidos, max_audios, instancia }) =>
       safe(async () => {
+        const e = await getEvo(instancia);
         const jid = toJid(contato, DEFAULT_COUNTRY);
-        const msgs = asArray(await evo.findMessages(jid, ids?.length ? 100 : limite)).sort((a: any, b: any) =>
+        const msgs = asArray(await e.findMessages(jid, ids?.length ? 100 : limite)).sort((a: any, b: any) =>
           (tsToIso(a.messageTimestamp) ?? "").localeCompare(tsToIso(b.messageTimestamp) ?? "")
         );
         const wanted = ids?.length ? new Set(ids) : null;
@@ -292,7 +405,7 @@ function buildServer(): McpServer {
         const transcripts = new Map<string, { texto?: string; erro?: string }>();
         for (const m of chosen) {
           try {
-            transcripts.set(String(m.key.id), { texto: await transcribeMessage(m, jid) });
+            transcripts.set(String(m.key.id), { texto: await transcribeMessage(e, m, jid) });
           } catch (err) {
             transcripts.set(String(m.key.id), { erro: (err as Error).message });
           }
@@ -314,6 +427,7 @@ function buildServer(): McpServer {
 
         console.log(`[transcrição] ${new Date().toISOString()} -> ${chosen.length} áudio(s) de ${jid}`);
         return {
+          instancia: e.instance,
           jid,
           provedor: TRANSCRIBE?.provider ?? null,
           audios_transcritos: [...transcripts.values()].filter((t) => t.texto !== undefined).length,
@@ -335,13 +449,15 @@ function buildServer(): McpServer {
       inputSchema: {
         contato: z.string().min(3).describe("Número ou JID da conversa"),
         ids: z.array(z.string().min(1)).min(1).max(6).describe("IDs das mensagens de imagem ou PDF (até 6)"),
+        instancia: instanciaParam,
       },
       annotations: { readOnlyHint: true, openWorldHint: true },
     },
-    async ({ contato, ids }) => {
+    async ({ contato, ids, instancia }) => {
       try {
+        const e = await getEvo(instancia);
         const jid = toJid(contato, DEFAULT_COUNTRY);
-        const msgs = asArray(await evo.findMessages(jid, 100));
+        const msgs = asArray(await e.findMessages(jid, 100));
         const byId = new Map<string, any>();
         for (const m of msgs) if (m?.key?.id && !byId.has(String(m.key.id))) byId.set(String(m.key.id), m);
 
@@ -366,7 +482,7 @@ function buildServer(): McpServer {
             continue;
           }
           try {
-            const media = await evo.getBase64FromMediaMessage({
+            const media = await e.getBase64FromMediaMessage({
               remoteJid: m.key.remoteJid ?? jid,
               fromMe: !!m.key.fromMe,
               id,
@@ -416,16 +532,18 @@ function buildServer(): McpServer {
       inputSchema: {
         termo: z.string().min(2).describe("Parte do nome ou do número"),
         limite: z.number().int().min(1).max(50).default(15),
+        instancia: instanciaParam,
       },
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
-    async ({ termo, limite }) =>
+    async ({ termo, limite, instancia }) =>
       safe(async () => {
+        const e = await getEvo(instancia);
         const t = termo.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
-        const contatos = asArray(await evo.findContacts())
+        const contatos = asArray(await e.findContacts())
           .map((c: any) => ({ nome: contactName(c) || null, jid: c.remoteJid ?? c.id }))
           .filter((c) => `${c.nome ?? ""}${c.jid ?? ""}`.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "").includes(t));
-        return { total_encontrado: contatos.length, contatos: contatos.slice(0, limite) };
+        return { instancia: e.instance, total_encontrado: contatos.length, contatos: contatos.slice(0, limite) };
       })
   );
 
@@ -436,11 +554,14 @@ function buildServer(): McpServer {
       description: "Confere se um ou mais números têm WhatsApp e retorna o JID correto de cada um.",
       inputSchema: {
         numeros: z.array(z.string().min(8)).min(1).max(20).describe("Números com DDD (DDI 55 é adicionado se faltar)"),
+        instancia: instanciaParam,
       },
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
-    async ({ numeros }) =>
-      safe(() => evo.whatsappNumbers(numeros.map((n) => toSendNumber(n, DEFAULT_COUNTRY))))
+    async ({ numeros, instancia }) =>
+      safe(async () =>
+        (await getEvo(instancia)).whatsappNumbers(numeros.map((n) => toSendNumber(n, DEFAULT_COUNTRY)))
+      )
   );
 
   if (!READ_ONLY) {
@@ -450,23 +571,25 @@ function buildServer(): McpServer {
         title: "Enviar mensagem de texto",
         description:
           "Envia UMA mensagem de texto pelo WhatsApp do usuário. Só use depois que o usuário confirmar " +
-          "o destinatário e o texto exatos. Para grupos, passe o JID terminado em @g.us.",
+          "o destinatário, o texto e a instância (de qual número sai) exatos. Para grupos, passe o JID terminado em @g.us.",
         inputSchema: {
           numero: z.string().min(3).describe("Número com DDD/DDI ou JID"),
           texto: z.string().min(1).max(4000).describe("Texto da mensagem"),
+          instancia: instanciaParam,
         },
         annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
       },
-      async ({ numero, texto }) => {
+      async ({ numero, texto, instancia }) => {
         if (!canSend()) {
           return fail(`Limite de ${MAX_SENDS_PER_HOUR} envios por hora atingido. Tente mais tarde.`);
         }
         return safe(async () => {
+          const e = await getEvo(instancia);
           const destino = toSendNumber(numero, DEFAULT_COUNTRY);
-          const res = await evo.sendText(destino, texto);
+          const res = await e.sendText(destino, texto);
           sendLog.push(Date.now());
-          console.log(`[envio] ${new Date().toISOString()} -> ${destino} (${texto.length} caracteres)`);
-          return { enviado: true, destino, id: res?.key?.id ?? null, status: res?.status ?? null };
+          console.log(`[envio] ${new Date().toISOString()} [${e.instance}] -> ${destino} (${texto.length} caracteres)`);
+          return { enviado: true, instancia: e.instance, destino, id: res?.key?.id ?? null, status: res?.status ?? null };
         });
       }
     );
@@ -484,12 +607,14 @@ function buildServer(): McpServer {
           somente_arquivadas: z.boolean().default(false).describe("Marca as conversas arquivadas com não lidas"),
           somente_grupos: z.boolean().default(false).describe("Marca os grupos com não lidas"),
           max_conversas: z.number().int().min(1).max(200).default(50).describe("Limite de conversas por chamada"),
+          instancia: instanciaParam,
         },
         annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
       },
-      async ({ contatos, somente_arquivadas, somente_grupos, max_conversas }) =>
+      async ({ contatos, somente_arquivadas, somente_grupos, max_conversas, instancia }) =>
         safe(async () => {
-          const chats = await loadChats();
+          const e = await getEvo(instancia);
+          const chats = await loadChats(e);
           let alvos: { jid: string; nome: string | null; nao_lidas: number }[];
           if (contatos?.length) {
             alvos = contatos.map((c) => {
@@ -514,7 +639,7 @@ function buildServer(): McpServer {
           const resultado = [];
           for (const a of alvos) {
             try {
-              const marcadas = await markChatRead(a.jid, a.nao_lidas);
+              const marcadas = await markChatRead(e, a.jid, a.nao_lidas);
               resultado.push({ jid: a.jid, nome: a.nome, mensagens_marcadas: marcadas });
             } catch (err) {
               resultado.push({ jid: a.jid, nome: a.nome, erro: (err as Error).message });
@@ -522,6 +647,7 @@ function buildServer(): McpServer {
           }
           console.log(`[lidas] ${new Date().toISOString()} -> ${resultado.length} conversa(s)`);
           return {
+            instancia: e.instance,
             conversas_processadas: resultado.length,
             restantes: Math.max(pendentes - alvos.length, 0),
             resultado,
@@ -539,18 +665,20 @@ function buildServer(): McpServer {
         inputSchema: {
           contatos: z.array(z.string().min(3)).min(1).max(20).describe("Números ou JIDs das conversas"),
           arquivar: z.boolean().default(true).describe("true arquiva, false desarquiva"),
+          instancia: instanciaParam,
         },
         annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
       },
-      async ({ contatos, arquivar }) =>
+      async ({ contatos, arquivar, instancia }) =>
         safe(async () => {
+          const e = await getEvo(instancia);
           const resultado = [];
           for (const c of contatos) {
             const jid = toJid(c, DEFAULT_COUNTRY);
             try {
-              const [ultima] = asArray(await evo.findMessages(jid, 1));
+              const [ultima] = asArray(await e.findMessages(jid, 1));
               if (!ultima?.key?.id) throw new Error("Nenhuma mensagem encontrada nessa conversa");
-              await evo.archiveChat(
+              await e.archiveChat(
                 jid,
                 {
                   key: { remoteJid: ultima.key.remoteJid ?? jid, fromMe: !!ultima.key.fromMe, id: String(ultima.key.id) },
@@ -563,7 +691,7 @@ function buildServer(): McpServer {
               resultado.push({ jid, ok: false, erro: (err as Error).message });
             }
           }
-          return { arquivar, resultado };
+          return { instancia: e.instance, arquivar, resultado };
         })
     );
   }

@@ -21,13 +21,29 @@ export class EvolutionClient {
     this.base = cfg.baseUrl.replace(/\/+$/, "");
   }
 
+  /** Nome da instância que este cliente usa. */
+  get instance(): string {
+    return this.cfg.instance;
+  }
+
+  /** Mesmo servidor e chave, outra instância. */
+  withInstance(instance: string): EvolutionClient {
+    return instance === this.cfg.instance ? this : new EvolutionClient({ ...this.cfg, instance });
+  }
+
+  /** Lista todas as instâncias do servidor (precisa da apikey global). */
+  fetchInstances() {
+    return this.call<any>("GET", "/instance/fetchInstances", undefined, undefined, false);
+  }
+
   private async call<T = unknown>(
     method: "GET" | "POST",
     path: string,
     body?: unknown,
-    timeoutMs?: number
+    timeoutMs?: number,
+    withInstance = true
   ): Promise<T> {
-    const url = `${this.base}${path}/${encodeURIComponent(this.cfg.instance)}`;
+    const url = withInstance ? `${this.base}${path}/${encodeURIComponent(this.cfg.instance)}` : `${this.base}${path}`;
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), timeoutMs ?? this.cfg.timeoutMs ?? 20000);
     try {
