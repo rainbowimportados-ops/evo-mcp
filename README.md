@@ -17,6 +17,35 @@ Servidor MCP remoto que roda na VPS, na frente da Evolution API, e deixa o Claud
 | `enviar_mensagem` | Envia uma mensagem de texto (some se `READ_ONLY=true`) |
 | `marcar_como_lida` | Marca como lidas conversas escolhidas, as arquivadas ou os grupos com não lidas (some se `READ_ONLY=true`) |
 | `arquivar_conversa` | Arquiva ou desarquiva conversas (some se `READ_ONLY=true`) |
+| `listar_instancias` | Lista as instâncias (números) que o conector pode usar, com status e número |
+
+### Várias instâncias (vários números)
+
+Todas as ferramentas aceitam o parâmetro opcional `instancia`: o nome como aparece no manager
+(ex.: `Instituto Vert`; maiúsculas, acentos e espaços não importam), uma parte única do nome
+ou o número do WhatsApp. Sem ele, tudo vai para a instância padrão do `.env` (`EVOLUTION_INSTANCE`).
+Para isso a `EVOLUTION_API_KEY` precisa ser a apikey **global** da Evolution.
+
+Para limitar quais instâncias o Claude pode usar, ponha no `.env` (a padrão sempre fica liberada):
+
+```
+EVOLUTION_ALLOWED_INSTANCES=Instituto Vert,COMERCIAL INSTITUTO VERT
+```
+
+### Vigia da recepção (roda sozinho, sem console)
+
+O conector vigia as instâncias a cada 10 min, das 8h às 22h (horário de Brasília):
+
+1. Se uma instância **conectada** passar **4 h sem receber nenhuma mensagem**, ele reinicia a conexão dela
+   (mantém o pareamento, não pede QR Code).
+2. Se depois de **1 h** ela continuar sem receber, ele **avisa pelo WhatsApp** o número da instância padrão,
+   mandando de outra instância conectada, que é preciso reconectar com QR Code.
+3. Se uma instância que estava conectada **cair**, também avisa (depois de 15 min).
+
+A ferramenta `status_recepcao` mostra a situação de cada instância e os últimos eventos.
+Ajustes opcionais no `.env`: `RECEPTION_WATCH=off` (desliga), `RECEPTION_ALERT=off` (não manda aviso),
+`RECEPTION_STALE_HOURS`, `RECEPTION_WATCH_INTERVAL_MIN`, `RECEPTION_ALERT_AFTER_MIN`,
+`RECEPTION_ACTIVE_FROM`/`RECEPTION_ACTIVE_TO` (horas), `RECEPTION_IGNORE` (instâncias separadas por vírgula).
 
 Feito para a **Evolution API v2**. Nenhum segredo fica neste repositório: tudo vai para o `.env` na VPS.
 

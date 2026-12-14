@@ -21,13 +21,29 @@ export class EvolutionClient {
     this.base = cfg.baseUrl.replace(/\/+$/, "");
   }
 
+  /** Nome da instância que este cliente usa. */
+  get instance(): string {
+    return this.cfg.instance;
+  }
+
+  /** Mesmo servidor e chave, outra instância. */
+  withInstance(instance: string): EvolutionClient {
+    return instance === this.cfg.instance ? this : new EvolutionClient({ ...this.cfg, instance });
+  }
+
+  /** Lista todas as instâncias do servidor (precisa da apikey global). */
+  fetchInstances() {
+    return this.call<any>("GET", "/instance/fetchInstances", undefined, undefined, false);
+  }
+
   private async call<T = unknown>(
-    method: "GET" | "POST",
+    method: "GET" | "POST" | "PUT",
     path: string,
     body?: unknown,
-    timeoutMs?: number
+    timeoutMs?: number,
+    withInstance = true
   ): Promise<T> {
-    const url = `${this.base}${path}/${encodeURIComponent(this.cfg.instance)}`;
+    const url = withInstance ? `${this.base}${path}/${encodeURIComponent(this.cfg.instance)}` : `${this.base}${path}`;
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), timeoutMs ?? this.cfg.timeoutMs ?? 20000);
     try {
@@ -76,6 +92,24 @@ export class EvolutionClient {
       page: 1,
       offset: limit,
     });
+  }
+
+  /** Mensagens mais recentes da instância inteira (todas as conversas), da mais nova para a mais antiga. */
+  findRecentMessages(limit: number) {
+    return this.call<any>("POST", "/chat/findMessages", { page: 1, offset: limit });
+  }
+
+  /** Reinicia a conexão da instância com o WhatsApp (mantém o pareamento; não pede QR Code). */
+  async restartInstance() {
+    try {
+      return await this.call<any>("POST", "/instance/restart", undefined, 30000);
+    } catch (err) {
+      // Algumas versões da Evolution v2 usam PUT nessa rota.
+      if (err instanceof EvolutionError && (err.status === 404 || err.status === 405)) {
+        return this.call<any>("PUT", "/instance/restart", undefined, 30000);
+      }
+      throw err;
+    }
   }
 
   whatsappNumbers(numbers: string[]) {
