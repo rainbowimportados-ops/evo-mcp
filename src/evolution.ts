@@ -37,7 +37,7 @@ export class EvolutionClient {
   }
 
   private async call<T = unknown>(
-    method: "GET" | "POST",
+    method: "GET" | "POST" | "PUT",
     path: string,
     body?: unknown,
     timeoutMs?: number,
@@ -92,6 +92,24 @@ export class EvolutionClient {
       page: 1,
       offset: limit,
     });
+  }
+
+  /** Mensagens mais recentes da instância inteira (todas as conversas), da mais nova para a mais antiga. */
+  findRecentMessages(limit: number) {
+    return this.call<any>("POST", "/chat/findMessages", { page: 1, offset: limit });
+  }
+
+  /** Reinicia a conexão da instância com o WhatsApp (mantém o pareamento; não pede QR Code). */
+  async restartInstance() {
+    try {
+      return await this.call<any>("POST", "/instance/restart", undefined, 30000);
+    } catch (err) {
+      // Algumas versões da Evolution v2 usam PUT nessa rota.
+      if (err instanceof EvolutionError && (err.status === 404 || err.status === 405)) {
+        return this.call<any>("PUT", "/instance/restart", undefined, 30000);
+      }
+      throw err;
+    }
   }
 
   whatsappNumbers(numbers: string[]) {

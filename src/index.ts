@@ -16,6 +16,7 @@ import {
 import { TRANSCRIBE_NOT_CONFIGURED, transcribeAudio, transcribeConfigFromEnv } from "./transcribe.js";
 import { mediaInfo, pdfText, stripDataUrl } from "./media.js";
 import { serverDiagnostics, APP_VERSION } from "./diagnostics.js";
+import { startWatchdog, watchdogStatus } from "./watchdog.js";
 
 // ---------------- configuração ----------------
 
@@ -525,6 +526,20 @@ function buildServer(): McpServer {
   );
 
   server.registerTool(
+    "status_recepcao",
+    {
+      title: "Vigia da recepção de mensagens",
+      description:
+        "Mostra o vigia que roda dentro do conector: para cada instância, quando chegou a última mensagem recebida, " +
+        "se está recebendo normalmente ou parada, quantas vezes o vigia reiniciou a conexão e os últimos eventos. " +
+        "O vigia reinicia sozinho uma instância que parou de receber e avisa pelo WhatsApp se não resolver.",
+      inputSchema: {},
+      annotations: { readOnlyHint: true, openWorldHint: false },
+    },
+    async () => safe(async () => watchdogStatus())
+  );
+
+  server.registerTool(
     "buscar_contatos",
     {
       title: "Buscar contatos",
@@ -763,6 +778,7 @@ app.get("/health", (_req, res) => {
 });
 
 app.listen(PORT, () => {
+  if (!CONFIG_ERROR) startWatchdog({ base: evo, listInstances });
   console.log(
     `evo-mcp ouvindo na porta ${PORT} | instância "${EVOLUTION_INSTANCE}" | ` +
       (READ_ONLY ? "SOMENTE LEITURA" : `envio liberado (máx. ${MAX_SENDS_PER_HOUR}/hora)`) +
