@@ -65,6 +65,16 @@ O instalador:
 
 Rodar o mesmo comando de novo atualiza o código e mantém o `.env`.
 
+### Consertar e pegar a URL (um comando)
+
+Se o conector ou o túnel caírem, ou para ver a URL de novo, rode na VPS:
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/rainbowimportados-ops/evo-mcp/main/conector.sh)
+```
+
+Ele liga o conector e o túnel se estiverem parados, testa os dois e mostra a URL pronta para colar no ChatGPT ou no Claude. Não apaga nada e não faz perguntas. Se o conector não estiver instalado, roda o instalador.
+
 ## Transcrição de áudios
 
 A ferramenta `transcrever_audios` baixa o áudio pela Evolution (`/chat/getBase64FromMediaMessage`) e
