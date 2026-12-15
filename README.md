@@ -38,12 +38,11 @@ O conector vigia as instâncias a cada 10 min, das 8h às 22h (horário de Bras�
 
 1. Se uma instância **conectada** passar **4 h sem receber nenhuma mensagem**, ele reinicia a conexão dela
    (mantém o pareamento, não pede QR Code).
-2. Se depois de **1 h** ela continuar sem receber, ele **avisa pelo WhatsApp** o número da instância padrão,
-   mandando de outra instância conectada, que é preciso reconectar com QR Code.
-3. Se uma instância que estava conectada **cair**, também avisa (depois de 15 min).
+2. Se continuar parada, a situação fica registrada (veja com `status_recepcao`). Aviso pelo WhatsApp
+   é opcional e vem **desligado**; para ligar, `RECEPTION_ALERT=on` no `.env`.
 
 A ferramenta `status_recepcao` mostra a situação de cada instância e os últimos eventos.
-Ajustes opcionais no `.env`: `RECEPTION_WATCH=off` (desliga), `RECEPTION_ALERT=off` (não manda aviso),
+Ajustes opcionais no `.env`: `RECEPTION_WATCH=off` (desliga), `RECEPTION_ALERT=on` (manda aviso pelo WhatsApp),
 `RECEPTION_STALE_HOURS`, `RECEPTION_WATCH_INTERVAL_MIN`, `RECEPTION_ALERT_AFTER_MIN`,
 `RECEPTION_ACTIVE_FROM`/`RECEPTION_ACTIVE_TO` (horas), `RECEPTION_IGNORE` (instâncias separadas por vírgula).
 

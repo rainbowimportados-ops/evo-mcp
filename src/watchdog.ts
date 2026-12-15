@@ -33,7 +33,8 @@ export const WATCH = {
   activeFrom: envHour("RECEPTION_ACTIVE_FROM", 8), // hora local
   activeTo: envHour("RECEPTION_ACTIVE_TO", 22), // hora local (exclusiva)
   timeZone: process.env.RECEPTION_TZ?.trim() || "America/Sao_Paulo",
-  alert: !off("RECEPTION_ALERT"),
+  // Avisos pelo WhatsApp ficam DESLIGADOS por padrão (pedido do Bê em 15/12). Para ligar: RECEPTION_ALERT=on.
+  alert: /^(1|true|sim|yes|on)$/i.test(process.env.RECEPTION_ALERT?.trim() ?? ""),
   // Instâncias ignoradas (separadas por vírgula).
   ignore: (process.env.RECEPTION_IGNORE ?? "")
     .split(",")
