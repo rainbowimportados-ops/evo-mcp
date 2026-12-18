@@ -31,6 +31,68 @@ flock -n 9 || exit 0
 cd "$DIR"
 [ -f .env ] || { log "Sem .env em $DIR; rode o install.sh primeiro."; exit 1; }
 
+# ---------- WAHA: configura sozinho ----------
+# Se o WAHA roda nesta VPS e o .env ainda não tem WAHA_API_KEY, pega a chave do container do WAHA,
+# confere se ela funciona, grava no .env e reinicia o conector já usando o WAHA.
+# Para continuar na Evolution, ponha WHATSAPP_BACKEND=evolution no .env.
+WAHA_NOTE="$DIR/.waha-note"
+note_once() { # registra no log só quando a mensagem muda (roda a cada 5 min)
+  [ "$(cat "$WAHA_NOTE" 2>/dev/null || true)" = "$*" ] && return 0
+  printf '%s' "$*" > "$WAHA_NOTE"
+  log "$*"
+}
+detect_waha_key() {
+  local k="" c f
+  for c in $(docker ps --format '{{.Names}}' 2>/dev/null || true); do
+    k="$(docker inspect "$c" --format '{{range .Config.Env}}{{println .}}{{end}}' 2>/dev/null \
+          | sed -n 's/^WAHA_API_KEY=//p; s/^WHATSAPP_API_KEY=//p' | head -1 || true)"
+    [ -n "$k" ] && break
+  done
+  if [ -z "$k" ]; then
+    while IFS= read -r f; do
+      [ "$f" = "$DIR/.env" ] && continue
+      k="$(sed -n 's/^WAHA_API_KEY=//p; s/^WHATSAPP_API_KEY=//p' "$f" 2>/dev/null | head -1 | tr -d "\"'\r" || true)"
+      [ -n "$k" ] && break
+    done < <(find /root /opt /home /srv -maxdepth 4 -name '.env' 2>/dev/null || true)
+  fi
+  printf '%s' "$k"
+}
+sync_waha_env() {
+  grep -qiE '^WHATSAPP_BACKEND=evo' .env && return 0          # escolha explícita pela Evolution
+  grep -qE '^WAHA_API_KEY=.' .env && return 0                  # já configurado
+  local key url code
+  key="$(detect_waha_key)"
+  if [ -z "$key" ]; then
+    note_once "WAHA: não achei a chave (WAHA_API_KEY) nesta VPS; o conector segue na Evolution."
+    return 0
+  fi
+  case "$key" in
+    sha512:*)
+      note_once "WAHA: a chave do WAHA está guardada como hash (sha512); ponha a chave original em WAHA_API_KEY no $DIR/.env."
+      return 0 ;;
+  esac
+  url="$(sed -n 's/^WAHA_API_URL=//p' .env | head -1 | tr -d '\r')"
+  url="${url:-https://waha.crmblpglobal.com}"
+  code="$(curl -s -o /dev/null -w '%{http_code}' -m 15 -H "X-Api-Key: $key" "$url/api/sessions" 2>/dev/null || true)"
+  if [ "$code" != "200" ]; then
+    note_once "WAHA: achei a chave, mas $url/api/sessions respondeu HTTP ${code:-sem resposta}; o conector segue na Evolution."
+    return 0
+  fi
+  umask 077
+  { echo ""; echo "# WAHA (configurado automaticamente pelo update.sh em $(date '+%Y-%m-%d %H:%M'))"
+    grep -qE '^WAHA_API_URL=' .env || echo "WAHA_API_URL=$url"
+    echo "WAHA_API_KEY=$key"
+    grep -qE '^WHATSAPP_BACKEND=' .env || echo "WHATSAPP_BACKEND=waha"
+  } >> .env
+  if docker compose up -d --force-recreate evo-mcp >/dev/null 2>&1; then
+    log "WAHA configurado: o conector agora usa $url (chave lida do container do WAHA)."
+  else
+    log "WAHA configurado no .env, mas o conector não reiniciou; ele pega na próxima atualização."
+  fi
+  rm -f "$WAHA_NOTE"
+}
+sync_waha_env || log "WAHA: erro inesperado ao configurar; tento de novo no próximo ciclo."
+
 LATEST="$(curl -fsSL -m 20 -H 'Accept: application/vnd.github.sha' \
   "https://api.github.com/repos/$REPO/commits/main" 2>/dev/null || true)"
 # Alternativa caso a API do GitHub limite ou recuse
@@ -62,7 +124,7 @@ trap 'rm -rf "$TMP" "$BACKUP" "$BUILD_OUT"' EXIT
 
 # Esvazia a pasta mantendo .env, versão, falhas e logs
 clean_dir() {
-  find "$DIR" -mindepth 1 -maxdepth 1 ! -name .env ! -name .version ! -name .failed ! -name logs -exec rm -rf {} +
+  find "$DIR" -mindepth 1 -maxdepth 1 ! -name .env ! -name .version ! -name .failed ! -name .waha-note ! -name logs -exec rm -rf {} +
 }
 
 # Guarda a versão atual para poder voltar (sem o log e o registro de falhas, que nunca voltam atrás)

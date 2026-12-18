@@ -1,6 +1,21 @@
-# evo-mcp — WhatsApp (Evolution API) como conector do Claude
+# evo-mcp — WhatsApp (WAHA ou Evolution API) como conector do Claude
 
-Servidor MCP remoto que roda na VPS, na frente da Evolution API, e deixa o Claude usar o WhatsApp.
+Servidor MCP remoto que roda na VPS, na frente do **WAHA** (ou da Evolution API), e deixa o Claude usar o WhatsApp.
+
+## WAHA (padrão quando configurado)
+
+Desde dez/2026 o conector fala com o WAHA em `https://waha.crmblpglobal.com`. As ferramentas são as mesmas;
+cada **sessão** do WAHA aparece como uma "instância".
+
+- **Configuração automática:** a atualização automática (`update.sh`, a cada 5 min) procura a chave do WAHA
+  no container do WAHA desta VPS (`WAHA_API_KEY` ou `WHATSAPP_API_KEY`), testa em `/api/sessions` e, se
+  funcionar, grava no `.env` e reinicia o conector já no WAHA. Não precisa abrir o terminal.
+- Se a chave do WAHA estiver guardada como hash (`sha512:...`), ponha a chave original em `WAHA_API_KEY` no `.env`.
+- Variáveis: `WAHA_API_URL` (padrão `https://waha.crmblpglobal.com`), `WAHA_API_KEY`, `WAHA_SESSION`
+  (sessão padrão; vazio = a primeira conectada), `WAHA_ALLOWED_SESSIONS` (lista opcional, separada por vírgula).
+- `WHATSAPP_BACKEND=evolution` no `.env` volta para a Evolution (e impede a configuração automática do WAHA).
+  `WHATSAPP_BACKEND=waha` força o WAHA. Sem essa variável, o conector usa o WAHA se houver `WAHA_API_KEY`.
+- O vigia da recepção funciona igual no WAHA (reinicia a sessão sem pedir QR Code).
 
 ## Ferramentas
 

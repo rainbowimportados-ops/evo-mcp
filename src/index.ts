@@ -13,6 +13,7 @@ import {
   toSendNumber,
   tsToIso,
 } from "./evolution.js";
+import { WahaClient } from "./waha.js";
 import { TRANSCRIBE_NOT_CONFIGURED, transcribeAudio, transcribeConfigFromEnv } from "./transcribe.js";
 import { mediaInfo, pdfText, stripDataUrl } from "./media.js";
 import { serverDiagnostics, APP_VERSION } from "./diagnostics.js";
@@ -22,13 +23,31 @@ import { startWatchdog, watchdogStatus } from "./watchdog.js";
 
 // Variável faltando não derruba o servidor: o /health mostra o que falta e o /mcp responde 503.
 // (Na Vercel, sair com erro vira só "FUNCTION_INVOCATION_FAILED", sem dizer o motivo.)
-const REQUIRED_VARS = ["EVOLUTION_API_URL", "EVOLUTION_API_KEY", "EVOLUTION_INSTANCE", "MCP_SECRET"] as const;
 const env = (name: string) => process.env[name]?.trim() ?? "";
+
+// Qual servidor de WhatsApp usar: "waha" ou "evolution".
+// Sem WHATSAPP_BACKEND, usa o WAHA quando WAHA_API_KEY estiver no .env; senão, a Evolution.
+const BACKEND: "waha" | "evolution" = /^waha$/i.test(env("WHATSAPP_BACKEND"))
+  ? "waha"
+  : /^evo(lution)?$/i.test(env("WHATSAPP_BACKEND"))
+    ? "evolution"
+    : env("WAHA_API_KEY")
+      ? "waha"
+      : "evolution";
+const BACKEND_NAME = BACKEND === "waha" ? "WAHA" : "Evolution API";
+
+const REQUIRED_VARS: readonly string[] =
+  BACKEND === "waha"
+    ? ["WAHA_API_KEY", "MCP_SECRET"]
+    : ["EVOLUTION_API_URL", "EVOLUTION_API_KEY", "EVOLUTION_INSTANCE", "MCP_SECRET"];
 const missingVars = REQUIRED_VARS.filter((n) => !env(n));
 
 const EVOLUTION_API_URL = env("EVOLUTION_API_URL");
 const EVOLUTION_API_KEY = env("EVOLUTION_API_KEY");
-const EVOLUTION_INSTANCE = env("EVOLUTION_INSTANCE");
+const WAHA_API_URL = env("WAHA_API_URL") || "https://waha.crmblpglobal.com";
+const WAHA_API_KEY = env("WAHA_API_KEY");
+// Instância (Evolution) ou sessão (WAHA) padrão. No WAHA, vazio = a primeira sessão conectada.
+let DEFAULT_INSTANCE = BACKEND === "waha" ? env("WAHA_SESSION") : env("EVOLUTION_INSTANCE");
 const MCP_SECRET = env("MCP_SECRET");
 const PORT = Number(process.env.PORT ?? 3000);
 const READ_ONLY = /^(1|true|sim|yes)$/i.test(process.env.READ_ONLY ?? "");
@@ -42,17 +61,19 @@ const CONFIG_ERROR: string | null = missingVars.length
     : null;
 if (CONFIG_ERROR) console.error(`Configuração incompleta: ${CONFIG_ERROR}`);
 
-const evo = new EvolutionClient({
-  baseUrl: EVOLUTION_API_URL,
-  apiKey: EVOLUTION_API_KEY,
-  instance: EVOLUTION_INSTANCE,
-});
+/** Cliente de WhatsApp: Evolution ou WAHA, com as mesmas operações. */
+type WaClient = EvolutionClient | WahaClient;
+
+let evo: WaClient =
+  BACKEND === "waha"
+    ? new WahaClient({ baseUrl: WAHA_API_URL, apiKey: WAHA_API_KEY, session: DEFAULT_INSTANCE || "default" })
+    : new EvolutionClient({ baseUrl: EVOLUTION_API_URL, apiKey: EVOLUTION_API_KEY, instance: DEFAULT_INSTANCE });
 
 // ---------------- várias instâncias ----------------
 
-// Opcional: lista (separada por vírgula) das instâncias que o Claude pode usar além da padrão.
-// Vazio = todas as instâncias que a apikey enxerga.
-const ALLOWED_INSTANCES = env("EVOLUTION_ALLOWED_INSTANCES")
+// Opcional: lista (separada por vírgula) das instâncias/sessões que o Claude pode usar além da padrão.
+// Vazio = todas as que a chave enxerga.
+const ALLOWED_INSTANCES = env(BACKEND === "waha" ? "WAHA_ALLOWED_SESSIONS" : "EVOLUTION_ALLOWED_INSTANCES")
   .split(",")
   .map((s) => s.trim())
   .filter(Boolean);
@@ -79,7 +100,7 @@ async function listInstances(force = false): Promise<InstanceInfo[]> {
   if (!force && instanceCache && Date.now() - instanceCache.at < 60_000) return instanceCache.list;
   const raw = await evo.fetchInstances();
   const allowed = new Set(ALLOWED_INSTANCES.map(normName));
-  const list = (Array.isArray(raw) ? raw : asArray(raw))
+  let list: InstanceInfo[] = (Array.isArray(raw) ? raw : asArray(raw))
     .map((it: any): InstanceInfo => {
       const i = it?.instance ?? it ?? {};
       const nome = String(it?.name ?? i.instanceName ?? i.name ?? "");
@@ -89,21 +110,34 @@ async function listInstances(force = false): Promise<InstanceInfo[]> {
         status: it?.connectionStatus ?? i.status ?? i.connectionStatus ?? null,
         numero: owner ? owner.split("@")[0] : null,
         perfil: it?.profileName ?? i.profileName ?? null,
-        padrao: normName(nome) === normName(EVOLUTION_INSTANCE),
+        padrao: false,
       };
     })
-    .filter((i: InstanceInfo) => i.nome && (i.padrao || !allowed.size || allowed.has(normName(i.nome))));
+    .filter((i: InstanceInfo) => i.nome);
+
+  // WAHA sem WAHA_SESSION: a padrão é a primeira sessão conectada (ou a primeira que existir).
+  if (BACKEND === "waha" && !env("WAHA_SESSION") && list.length) {
+    const escolhida = list.find((i) => i.status === "open") ?? list[0];
+    if (normName(escolhida.nome) !== normName(DEFAULT_INSTANCE)) {
+      DEFAULT_INSTANCE = escolhida.nome;
+      evo = evo.withInstance(escolhida.nome);
+    }
+  }
+  list = list
+    .map((i) => ({ ...i, padrao: normName(i.nome) === normName(DEFAULT_INSTANCE) }))
+    .filter((i) => i.padrao || !allowed.size || allowed.has(normName(i.nome)));
   instanceCache = { at: Date.now(), list };
   return list;
 }
 
 /**
  * Devolve o cliente da instância pedida (nome, parte única do nome ou número do WhatsApp).
- * Sem 'instancia', usa a padrão (EVOLUTION_INSTANCE).
+ * Sem 'instancia', usa a padrão (EVOLUTION_INSTANCE / WAHA_SESSION).
  */
-async function getEvo(instancia?: string): Promise<EvolutionClient> {
+async function getEvo(instancia?: string): Promise<WaClient> {
   const pedido = instancia?.trim();
-  if (!pedido || normName(pedido) === normName(EVOLUTION_INSTANCE)) return evo;
+  if (BACKEND === "waha" && !env("WAHA_SESSION")) await listInstances(); // descobre a sessão padrão
+  if (!pedido || normName(pedido) === normName(DEFAULT_INSTANCE)) return evo;
   const list = await listInstances();
   const want = normName(pedido);
   const digits = pedido.replace(/\D/g, "");
@@ -135,7 +169,7 @@ const instanciaParam = z
   .min(1)
   .optional()
   .describe(
-    `Instância do WhatsApp a usar: nome (ex.: "Instituto Vert") ou número. Sem isso usa a padrão ("${EVOLUTION_INSTANCE}"). ` +
+    `Instância do WhatsApp a usar: nome (ex.: "Instituto Vert") ou número. Sem isso usa a padrão (${DEFAULT_INSTANCE ? `"${DEFAULT_INSTANCE}"` : "a primeira sessão conectada"}). ` +
       "Veja as opções com listar_instancias."
   );
 
@@ -155,7 +189,7 @@ function knownTranscript(m: any): string | undefined {
   return id ? transcriptCache.get(id) : undefined;
 }
 
-async function transcribeMessage(e: EvolutionClient, m: any, jid: string): Promise<string> {
+async function transcribeMessage(e: WaClient, m: any, jid: string): Promise<string> {
   const known = knownTranscript(m);
   if (known) return known;
   if (!TRANSCRIBE) throw new Error(TRANSCRIBE_NOT_CONFIGURED);
@@ -165,7 +199,7 @@ async function transcribeMessage(e: EvolutionClient, m: any, jid: string): Promi
     fromMe: !!m.key.fromMe,
     id,
   });
-  if (!media?.base64) throw new Error("A Evolution não devolveu o arquivo do áudio (pode ter expirado).");
+  if (!media?.base64) throw new Error(`O ${BACKEND_NAME} não devolveu o arquivo do áudio (pode ter expirado).`);
   const mimetype = media.mimetype ?? m?.message?.audioMessage?.mimetype ?? "audio/ogg";
   const text = await transcribeAudio(TRANSCRIBE, media.base64, mimetype, TRANSCRIBE_LANGUAGE);
   if (transcriptCache.size >= TRANSCRIPT_CACHE_MAX) {
@@ -214,7 +248,7 @@ interface ChatInfo {
   ultima_mensagem?: string;
 }
 
-async function loadChats(e: EvolutionClient): Promise<ChatInfo[]> {
+async function loadChats(e: WaClient): Promise<ChatInfo[]> {
   const chats = asArray(await e.findChats());
   return chats.map((c: any) => ({
     nome: contactName(c) || null,
@@ -228,11 +262,11 @@ async function loadChats(e: EvolutionClient): Promise<ChatInfo[]> {
 }
 
 const ARCHIVE_UNKNOWN =
-  "A Evolution API não está informando quais conversas estão arquivadas (nenhuma conversa veio com essa " +
+  `O ${BACKEND_NAME} não está informando quais conversas estão arquivadas (nenhuma conversa veio com essa ` +
   "marcação). Use o filtro por grupos ou passe os contatos/JIDs diretamente.";
 
 /** Marca como lidas as mensagens recebidas mais recentes de uma conversa. */
-async function markChatRead(e: EvolutionClient, jid: string, unread: number): Promise<number> {
+async function markChatRead(e: WaClient, jid: string, unread: number): Promise<number> {
   const limit = Math.min(Math.max(unread, 1), 100);
   const msgs = asArray(await e.findMessages(jid, limit));
   // A Evolution às vezes devolve a mesma mensagem duas vezes; a API recusa IDs repetidos.
@@ -253,7 +287,7 @@ function buildServer(): McpServer {
     { name: "evolution-whatsapp", version: "1.0.0" },
     {
       instructions:
-        `Acesso ao WhatsApp do usuário pela Evolution API. Instância padrão: "${EVOLUTION_INSTANCE}". ` +
+        `Acesso ao WhatsApp do usuário pelo ${BACKEND_NAME}. Instância padrão: ${DEFAULT_INSTANCE ? `"${DEFAULT_INSTANCE}"` : "a primeira sessão conectada"}. ` +
         "Há outras instâncias (outros números): veja com listar_instancias e passe 'instancia' nas ferramentas; " +
         "sem 'instancia' tudo vai para a padrão. Quando o usuário falar de um número ou empresa específica, use a instância dela. " +
         "Use as ferramentas de leitura livremente. Antes de usar enviar_mensagem, mostre ao usuário a instância (de qual número sai), o " +
@@ -267,7 +301,7 @@ function buildServer(): McpServer {
     "status_whatsapp",
     {
       title: "Status da conexão do WhatsApp",
-      description: "Mostra se a instância do WhatsApp na Evolution API está conectada (open), conectando ou desconectada.",
+      description: `Mostra se a instância do WhatsApp no ${BACKEND_NAME} está conectada (open), conectando ou desconectada.`,
       inputSchema: { instancia: instanciaParam },
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
@@ -279,13 +313,16 @@ function buildServer(): McpServer {
     {
       title: "Listar instâncias do WhatsApp",
       description:
-        "Lista as instâncias (números de WhatsApp) da Evolution que este conector pode usar, com status " +
+        `Lista as instâncias (números de WhatsApp; no WAHA, as sessões) do ${BACKEND_NAME} que este conector pode usar, com status ` +
         "(open = conectada, close = desconectada), número e nome do perfil. Use o nome no parâmetro 'instancia' das outras ferramentas.",
       inputSchema: {},
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
     async () =>
-      safe(async () => ({ padrao: EVOLUTION_INSTANCE, instancias: await listInstances(true) }))
+      safe(async () => {
+        const instancias = await listInstances(true);
+        return { servidor: BACKEND_NAME, padrao: DEFAULT_INSTANCE || null, instancias };
+      })
   );
 
   server.registerTool(
@@ -294,7 +331,7 @@ function buildServer(): McpServer {
       title: "Listar conversas",
       description:
         "Lista as conversas mais recentes do WhatsApp, com nome, número/JID, não lidas, se está arquivada " +
-        "(null quando a Evolution não informa) e data da última atividade. Use 'busca' para filtrar por nome ou número.",
+        "(null quando o servidor não informa) e data da última atividade. Use 'busca' para filtrar por nome ou número.",
       inputSchema: {
         limite: z.number().int().min(1).max(100).default(20).describe("Quantas conversas retornar (1-100)"),
         busca: z.string().optional().describe("Filtra por parte do nome ou do número"),
@@ -488,7 +525,7 @@ function buildServer(): McpServer {
               fromMe: !!m.key.fromMe,
               id,
             });
-            if (!media?.base64) throw new Error("a Evolution não devolveu o arquivo (pode ter expirado)");
+            if (!media?.base64) throw new Error(`o ${BACKEND_NAME} não devolveu o arquivo (pode ter expirado)`);
             if (info.kind === "image") {
               const mimeType = String(media.mimetype ?? info.mimetype).split(";")[0].trim() || "image/jpeg";
               content.push({ type: "text", text: head });
@@ -522,7 +559,11 @@ function buildServer(): McpServer {
       inputSchema: {},
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
-    async () => safe(() => serverDiagnostics())
+    async () =>
+      safe(async () => ({
+        whatsapp: { servidor: BACKEND_NAME, url: BACKEND === "waha" ? WAHA_API_URL : EVOLUTION_API_URL, padrao: DEFAULT_INSTANCE || null },
+        ...(await serverDiagnostics()),
+      }))
   );
 
   server.registerTool(
@@ -778,9 +819,16 @@ app.get("/health", (_req, res) => {
 });
 
 app.listen(PORT, () => {
-  if (!CONFIG_ERROR) startWatchdog({ base: evo, listInstances });
+  if (!CONFIG_ERROR) {
+    startWatchdog({
+      // Sempre o cliente atual (no WAHA a sessão padrão pode ser descoberta depois).
+      base: { withInstance: (n: string) => evo.withInstance(n) } as any,
+      listInstances,
+      painel: BACKEND === "waha" ? "painel do WAHA (Dashboard)" : "painel da Evolution",
+    });
+  }
   console.log(
-    `evo-mcp ouvindo na porta ${PORT} | instância "${EVOLUTION_INSTANCE}" | ` +
+    `evo-mcp ouvindo na porta ${PORT} | ${BACKEND_NAME} | instância "${DEFAULT_INSTANCE || "(primeira conectada)"}" | ` +
       (READ_ONLY ? "SOMENTE LEITURA" : `envio liberado (máx. ${MAX_SENDS_PER_HOUR}/hora)`) +
       ` | transcrição: ${TRANSCRIBE ? `${TRANSCRIBE.provider} (${TRANSCRIBE.model})` : "desligada (sem chave)"}`
   );

@@ -11,7 +11,15 @@
 //   4. Se uma instância que estava conectada cair (close), avisa também.
 // Tudo fica registrado e aparece na ferramenta status_recepcao.
 
-import { EvolutionClient, asArray } from "./evolution.js";
+import { asArray } from "./evolution.js";
+
+/** O que o vigia precisa do cliente de WhatsApp (Evolution ou WAHA). */
+export interface WatchClient {
+  withInstance(name: string): WatchClient;
+  findRecentMessages(limit: number): Promise<any>;
+  restartInstance(): Promise<any>;
+  sendText(number: string, text: string): Promise<any>;
+}
 
 const envNum = (name: string, def: number) => {
   const n = Number(process.env[name]);
@@ -112,7 +120,7 @@ function tsMs(ts: unknown): number | null {
 }
 
 /** Quando chegou a última mensagem recebida (não enviada por mim) na instância. */
-async function lastReceived(e: EvolutionClient): Promise<number | null> {
+async function lastReceived(e: WatchClient): Promise<number | null> {
   const msgs = asArray(await e.findRecentMessages(40));
   let best: number | null = null;
   for (const m of msgs) {
@@ -124,7 +132,9 @@ async function lastReceived(e: EvolutionClient): Promise<number | null> {
 }
 
 export interface WatchDeps {
-  base: EvolutionClient;
+  base: WatchClient;
+  /** Onde o usuário reconecta pelo QR Code (ex.: "painel do WAHA"). */
+  painel?: string;
   listInstances: (force?: boolean) => Promise<InstanceLike[]>;
 }
 
@@ -198,7 +208,7 @@ async function tick(deps: WatchDeps) {
             list,
             inst.nome,
             `⚠️ Vigia do WhatsApp: a instância "${inst.nome}" está desconectada desde ${localTime(st.quedaDesde)}. ` +
-              "Abra o painel da Evolution e reconecte pelo QR Code."
+              `Abra o ${deps.painel ?? "painel da Evolution"} e reconecte pelo QR Code.`
           );
         }
       }
@@ -256,7 +266,7 @@ async function tick(deps: WatchDeps) {
         inst.nome,
         `⚠️ Vigia do WhatsApp: a instância "${inst.nome}" aparece conectada, mas não recebe mensagens desde ` +
           `${localTime(st.ultimaRecebida) ?? "não sei quando"}. Já reiniciei a conexão e não voltou. ` +
-          "Se não for só um dia parado, reconecte pelo QR Code no painel da Evolution (Desconectar → Gerar QR Code)."
+          `Se não for só um dia parado, reconecte pelo QR Code no ${deps.painel ?? "painel da Evolution"}.`
       );
     }
   }
