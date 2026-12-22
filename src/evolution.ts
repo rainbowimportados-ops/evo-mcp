@@ -169,10 +169,14 @@ export function toJid(input: string, defaultCountry = "55"): string {
   return `${digits}@s.whatsapp.net`;
 }
 
-/** Para envio: grupos vão como JID, pessoas como só dígitos. */
+/**
+ * Para envio: pessoas com número vão como só dígitos; grupos e contatos sem número (@lid,
+ * identificador interno do WhatsApp) vão como JID. Tirar o "@lid" deixava só o identificador,
+ * que virava um telefone inexistente (ex.: 1007...@c.us) e o envio esgotava o tempo.
+ */
 export function toSendNumber(input: string, defaultCountry = "55"): string {
   const jid = toJid(input, defaultCountry);
-  return jid.endsWith("@g.us") ? jid : jid.split("@")[0];
+  return jid.endsWith("@s.whatsapp.net") || jid.endsWith("@c.us") ? jid.split("@")[0] : jid;
 }
 
 export function asArray(data: any): any[] {
