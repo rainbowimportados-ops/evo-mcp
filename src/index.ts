@@ -14,6 +14,7 @@ import {
   tsToIso,
 } from "./evolution.js";
 import { WahaClient } from "./waha.js";
+import { mountVertBridge } from "./vert-bridge.js";
 import { TRANSCRIBE_NOT_CONFIGURED, transcribeAudio, transcribeConfigFromEnv } from "./transcribe.js";
 import { mediaInfo, pdfText, stripDataUrl } from "./media.js";
 import { serverDiagnostics, APP_VERSION } from "./diagnostics.js";
@@ -761,6 +762,7 @@ const app = express();
 app.disable("x-powered-by");
 app.set("trust proxy", true);
 app.use(express.json({ limit: "1mb" }));
+mountVertBridge(app);
 
 function secretMatches(candidate: string | undefined): boolean {
   if (!candidate) return false;
